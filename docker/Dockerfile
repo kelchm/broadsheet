@@ -1,5 +1,5 @@
 # trixie (not bookworm): go-fitz's prebuilt arm64 MuPDF lib needs glibc >= 2.38.
-FROM golang:1.26-trixie AS builder
+FROM golang:1.26-trixie@sha256:6528405cc3bc8f204383389e66fe5f3c4e436d1a1a02f154a8ea2d133fe34163 AS builder
 
 WORKDIR /src
 COPY go.mod go.sum ./
@@ -19,7 +19,7 @@ RUN go build -trimpath \
     -o /out/broadsheet-server ./cmd/broadsheet-server
 RUN mkdir -p /data
 
-FROM gcr.io/distroless/cc-debian13:nonroot
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
 COPY --from=builder /out/broadsheet-server /usr/local/bin/broadsheet-server
 COPY --from=builder --chown=nonroot:nonroot /data /data
 # Soft heap ceiling: keeps render spikes GC-bounded on small hosts. Override
