@@ -14,6 +14,19 @@
     schedule: ["before 6am on saturday"],
   },
 
+  customManagers: [
+    {
+      // Track the MuPDF source version built inside docker/Dockerfile.
+      // Bumps require updating ARG MUPDF_SHA256 from the GitHub Release asset
+      // digest before merging.
+      customType: "regex",
+      managerFilePatterns: ["docker/Dockerfile"],
+      matchStrings: [
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\s+ARG MUPDF_VERSION=(?<currentValue>\\S+)",
+      ],
+    },
+  ],
+
   packageRules: [
     { matchManagers: ["github-actions"], groupName: "GitHub Actions" },
     { matchManagers: ["gomod"], matchDepTypes: ["indirect"], enabled: true },

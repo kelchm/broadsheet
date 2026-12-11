@@ -3,14 +3,14 @@ package rasterize
 import (
 	"context"
 	"fmt"
-	"image"
 	"math"
 	"os"
 	"path/filepath"
 	"runtime/debug"
 
-	"github.com/disintegration/imaging"
 	"github.com/gen2brain/go-fitz"
+
+	"github.com/kelchm/broadsheet/internal/imgops"
 )
 
 // FitzRasterizer renders PDFs using go-fitz, which links the bundled MuPDF via
@@ -66,13 +66,12 @@ func (f *FitzRasterizer) Rasterize(ctx context.Context, pdfPath, pngPath string,
 		return fmt.Errorf("rasterize: %w", err)
 	}
 
-	// Grayscale into an 8-bit buffer (a quarter of imaging.Grayscale's NRGBA
-	// clone — the raster is the largest allocation in the process), then
-	// resize; imaging's scanner reads the source incrementally, so the small
-	// Gray image is the only extra copy.
-	gray := toGray(img)
+	// Grayscale into an 8-bit buffer (a quarter of RGBA — the raster is the
+	// largest allocation in the process), then downscale directly in 8-bit
+	// grayscale and write an 8-bit grayscale PNG.
+	gray := imgops.ToGray(img)
 	img = nil //nolint:ineffassign,wastedassign // release the raster before the resize allocates
-	resized := imaging.Resize(gray, width, 0, imaging.Lanczos)
+	resized := imgops.Resize(gray, width, 0)
 
 	// Write atomically: encode to a temp file in the destination directory,
 	// then rename into place. This guarantees a concurrent reader (or a second
@@ -84,7 +83,7 @@ func (f *FitzRasterizer) Rasterize(ctx context.Context, pdfPath, pngPath string,
 	tmpName := tmp.Name()
 	defer func() { _ = os.Remove(tmpName) }() // no-op once renamed
 
-	if err := imaging.Encode(tmp, resized, imaging.PNG); err != nil {
+	if err := imgops.EncodePNG(tmp, resized); err != nil {
 		_ = tmp.Close()
 		return fmt.Errorf("rasterize: encode png: %w", err)
 	}
@@ -116,23 +115,4 @@ func deriveDPI(doc *fitz.Document, width int) float64 {
 	}
 	dpi := 72 * 1.5 * float64(width) / float64(bounds.Dx())
 	return math.Min(maxDPI, math.Max(minDPI, dpi))
-}
-
-// toGray converts the raster to 8-bit grayscale (Rec. 601 luma).
-func toGray(src *image.RGBA) *image.Gray {
-	b := src.Bounds()
-	dst := image.NewGray(b)
-	for y := b.Min.Y; y < b.Max.Y; y++ {
-		si := src.PixOffset(b.Min.X, y)
-		di := dst.PixOffset(b.Min.X, y)
-		for x := b.Min.X; x < b.Max.X; x++ {
-			r, g, bl := src.Pix[si], src.Pix[si+1], src.Pix[si+2]
-			// (299+587+114)*255/1000 = 255: the weighted sum of three bytes
-			// cannot exceed a byte.
-			dst.Pix[di] = uint8((299*int(r) + 587*int(g) + 114*int(bl)) / 1000) //nolint:gosec // G115: bounded by construction, see above
-			si += 4
-			di++
-		}
-	}
-	return dst
 }

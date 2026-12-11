@@ -37,6 +37,9 @@ func TestRasterize_FixturePDF(t *testing.T) {
 	if format != "png" {
 		t.Errorf("format = %q, want png", format)
 	}
+	if _, ok := img.(*image.Gray); !ok {
+		t.Errorf("decoded master type = %T, want *image.Gray (8-bit grayscale PNG)", img)
+	}
 	b := img.Bounds()
 	if b.Dx() != width {
 		t.Errorf("width = %d, want %d", b.Dx(), width)

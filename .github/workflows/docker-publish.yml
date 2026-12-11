@@ -82,18 +82,54 @@ jobs:
           cache-to: type=gha,mode=max
       - name: Smoke test images
         run: |
-          # Exercises the dynamic loader + bundled MuPDF linkage on both arches.
-          docker run --rm --platform linux/amd64 broadsheet-smoke:amd64 --version
-          docker run --rm --platform linux/arm64 broadsheet-smoke:arm64 --version
-          # Boot the amd64 server and poll liveness (random host port).
-          cid=$(docker run -d -P broadsheet-smoke:amd64)
-          trap 'docker rm -f "$cid" >/dev/null' EXIT
-          addr=$(docker port "$cid" 8080/tcp | head -n1)
-          for _ in $(seq 1 20); do
-            if curl -fsS "http://${addr}/health" >/dev/null; then exit 0; fi
-            sleep 1
+          set -euo pipefail
+          mupdf_ver=$(sed -n 's/^ARG MUPDF_VERSION=//p' docker/Dockerfile)
+          test -n "$mupdf_ver"
+          today=$(date -u +%Y%m%d)
+          # Exercise the dynamic loader, linked MuPDF version, and full
+          # PDF -> 8-bit grayscale PNG rasterization on BOTH architectures.
+          # Mount under a fixture-only source ID with today's UTC date and hit
+          # the dated endpoint so startup reconciliation and retention pruning
+          # cannot race or supersede the test fixture.
+          for arch in amd64 arm64; do
+            echo "=== Smoke testing linux/${arch} ==="
+            docker run --rm --platform "linux/${arch}" "broadsheet-smoke:${arch}" --version
+            cid=$(docker run -d -P --platform "linux/${arch}" \
+              -e BROADSHEET_POLL_INTERVAL=24h \
+              -v "${PWD}/internal/rasterize/testdata/one-page.pdf:/data/archive/smoke-fixture/${today}.pdf:ro" \
+              "broadsheet-smoke:${arch}")
+            tmpbin=$(mktemp)
+            tmppng=$(mktemp)
+            cleanup() {
+              rm -f "$tmpbin" "$tmppng"
+              docker rm -fv "$cid" >/dev/null 2>&1 || true
+            }
+            trap cleanup EXIT
+            docker cp "${cid}:/usr/local/bin/broadsheet-server" "$tmpbin"
+            grep -Fqa "MuPDF ${mupdf_ver}" "$tmpbin"
+            addr=$(docker port "$cid" 8080/tcp | head -n1)
+            healthy=0
+            for _ in $(seq 1 30); do
+              if curl -fsS "http://${addr}/health" >/dev/null; then
+                healthy=1
+                break
+              fi
+              sleep 1
+            done
+            if [ "$healthy" -ne 1 ]; then
+              echo "linux/${arch} server never became healthy"
+              docker logs "$cid"
+              exit 1
+            fi
+            if ! curl -fsS "http://${addr}/paper/smoke-fixture/${today}.png?w=400" -o "$tmppng"; then
+              echo "linux/${arch} PDF rasterization failed"
+              docker logs "$cid"
+              exit 1
+            fi
+            file "$tmppng" | grep -Eq "PNG image data.*8-bit grayscale"
+            cleanup
+            trap - EXIT
           done
-          echo "server never became healthy"; docker logs "$cid"; exit 1
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .

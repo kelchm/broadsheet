@@ -150,3 +150,38 @@ func TestContentTrim_BleedZoneScalesWithHeight(t *testing.T) {
 		t.Fatalf("tall-page top = %d, want ~185 (strip skipped, inside bleed zone)", tallTop)
 	}
 }
+
+func TestContentTrim_GrayFastPathMatchesGeneric(t *testing.T) {
+	gray := page(500, span{80, 420, 120, 880})
+	// Build an identical RGBA image to exercise the non-Gray fallback path.
+	b := gray.Bounds()
+	rgba := image.NewRGBA(b)
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			v := gray.GrayAt(x, y).Y
+			rgba.SetRGBA(x, y, color.RGBA{R: v, G: v, B: v, A: 255})
+		}
+	}
+	det := NewContentTrim()
+	bGray, fGray, err := det.Detect(context.Background(), gray, Hints{})
+	if err != nil {
+		t.Fatalf("Detect(Gray): %v", err)
+	}
+	bRGBA, fRGBA, err := det.Detect(context.Background(), rgba, Hints{})
+	if err != nil {
+		t.Fatalf("Detect(RGBA): %v", err)
+	}
+	if fGray != fRGBA || bGray != bRGBA {
+		t.Fatalf("Gray fast path (%v, %v) != generic RGBA (%v, %v)", bGray, fGray, bRGBA, fRGBA)
+	}
+}
+
+func BenchmarkContentTrim_Gray(b *testing.B) {
+	img := page(2400, span{120, 2280, 80, 920})
+	det := NewContentTrim()
+	ctx := context.Background()
+	b.ResetTimer()
+	for b.Loop() {
+		_, _, _ = det.Detect(ctx, img, Hints{})
+	}
+}

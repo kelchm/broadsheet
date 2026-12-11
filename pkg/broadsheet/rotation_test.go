@@ -3,14 +3,12 @@ package broadsheet
 import (
 	"context"
 	"errors"
-	"image/color"
 	"path/filepath"
 	"testing"
 	"time"
 
-	"github.com/disintegration/imaging"
-
 	"github.com/kelchm/broadsheet/internal/archive"
+	"github.com/kelchm/broadsheet/internal/imgops"
 	"github.com/kelchm/broadsheet/internal/source"
 )
 
@@ -175,7 +173,7 @@ func TestResult_ETagVariesWithParamsOnly(t *testing.T) {
 func TestCompose_CoverNeverUpscales(t *testing.T) {
 	// A canvas larger than the page with fit=cover must not interpolate the
 	// page up; the native-resolution page is centered with background around it.
-	page := imaging.New(400, 600, color.Gray{Y: 100})
+	page := imgops.NewGray(400, 600, 100)
 	out := compose(page, RenderOptions{OutputWidth: 800, OutputHeight: 900, Fit: FitCover, MarginPct: -1}, 400)
 	if out.Bounds().Dx() != 800 || out.Bounds().Dy() != 900 {
 		t.Fatalf("dims = %dx%d, want 800x900", out.Bounds().Dx(), out.Bounds().Dy())
