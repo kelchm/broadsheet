@@ -2,19 +2,17 @@ package render
 
 import (
 	"context"
-	"image/color"
 	"path/filepath"
 	"testing"
 
-	"github.com/disintegration/imaging"
-
+	"github.com/kelchm/broadsheet/internal/imgops"
 	"github.com/kelchm/broadsheet/internal/source"
 )
 
 func TestRenderImageResizesToWidth(t *testing.T) {
 	dir := t.TempDir()
 	src := filepath.Join(dir, "in.png")
-	if err := imaging.Save(imaging.New(200, 100, color.NRGBA{200, 200, 200, 255}), src); err != nil {
+	if err := imgops.SavePNG(imgops.NewGray(200, 100, 200), src); err != nil {
 		t.Fatalf("save fixture: %v", err)
 	}
 
@@ -23,7 +21,7 @@ func TestRenderImageResizesToWidth(t *testing.T) {
 		t.Fatalf("Render: %v", err)
 	}
 
-	out, err := imaging.Open(dst)
+	out, err := imgops.Open(dst)
 	if err != nil {
 		t.Fatalf("open output: %v", err)
 	}
@@ -50,7 +48,7 @@ func TestRenderPDFDispatchesToRasterizer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Render(MediaPDF): %v", err)
 	}
-	out, err := imaging.Open(dst)
+	out, err := imgops.Open(dst)
 	if err != nil {
 		t.Fatalf("open output: %v", err)
 	}

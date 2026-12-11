@@ -80,14 +80,33 @@ func (t *ContentTrim) Detect(ctx context.Context, img image.Image, _ Hints) (Box
 	// Per-row and per-column ink counts in one pass over the pixels.
 	rowInk := make([]int, h)
 	colInk := make([]int, w)
-	for y := 0; y < h; y++ {
-		if ctx.Err() != nil {
-			return Full(), false, ctx.Err()
+	if g, ok := img.(*image.Gray); ok {
+		thresh := t.DarkThreshold
+		for y := 0; y < h; y++ {
+			if ctx.Err() != nil {
+				return Full(), false, ctx.Err()
+			}
+			off := g.PixOffset(b.Min.X, b.Min.Y+y)
+			row := g.Pix[off : off+w]
+			ink := 0
+			for x, px := range row {
+				if px <= thresh {
+					ink++
+					colInk[x]++
+				}
+			}
+			rowInk[y] = ink
 		}
-		for x := 0; x < w; x++ {
-			if luma(img.At(b.Min.X+x, b.Min.Y+y)) <= t.DarkThreshold {
-				rowInk[y]++
-				colInk[x]++
+	} else {
+		for y := 0; y < h; y++ {
+			if ctx.Err() != nil {
+				return Full(), false, ctx.Err()
+			}
+			for x := 0; x < w; x++ {
+				if luma(img.At(b.Min.X+x, b.Min.Y+y)) <= t.DarkThreshold {
+					rowInk[y]++
+					colInk[x]++
+				}
 			}
 		}
 	}

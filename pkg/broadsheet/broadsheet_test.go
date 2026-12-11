@@ -12,10 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/disintegration/imaging"
-
 	"github.com/kelchm/broadsheet/internal/archive"
 	"github.com/kelchm/broadsheet/internal/catalog"
+	"github.com/kelchm/broadsheet/internal/imgops"
 	"github.com/kelchm/broadsheet/internal/source"
 	"github.com/kelchm/broadsheet/internal/store"
 )
@@ -46,7 +45,7 @@ func TestMemCursors_AdvancePerDevice(t *testing.T) {
 }
 
 func TestCompose_Dimensions(t *testing.T) {
-	page := imaging.New(400, 600, color.Gray{Y: 128}) // a portrait "page"
+	page := imgops.NewGray(400, 600, 128) // a portrait "page"
 	const master = 400
 
 	// Both w and h: output is exactly that canvas, for contain and cover.
@@ -74,14 +73,14 @@ func TestCompose_Dimensions(t *testing.T) {
 // [x0,x1)×[y0,y1) — i.e. wide whitespace margins for ContentTrim to remove.
 func borderedPNG(t *testing.T, w, h, x0, y0, x1, y1 int) []byte {
 	t.Helper()
-	img := imaging.New(w, h, color.NRGBA{R: 255, G: 255, B: 255, A: 255})
+	img := imgops.NewGray(w, h, 255)
 	for y := y0; y < y1; y++ {
 		for x := x0; x < x1; x++ {
-			img.Set(x, y, color.NRGBA{A: 255})
+			img.SetGray(x, y, color.Gray{Y: 0})
 		}
 	}
 	var buf bytes.Buffer
-	if err := imaging.Encode(&buf, img, imaging.PNG); err != nil {
+	if err := imgops.EncodePNG(&buf, img); err != nil {
 		t.Fatalf("encode bordered png: %v", err)
 	}
 	return buf.Bytes()
@@ -140,9 +139,9 @@ func TestServe_AppliesCrop(t *testing.T) {
 // uniformPNG returns PNG bytes for a small fixture image of the given gray level.
 func uniformPNG(t *testing.T, level uint8) []byte {
 	t.Helper()
-	img := imaging.New(32, 48, color.NRGBA{R: level, G: level, B: level, A: 255})
+	img := imgops.NewGray(32, 48, level)
 	var buf bytes.Buffer
-	if err := imaging.Encode(&buf, img, imaging.PNG); err != nil {
+	if err := imgops.EncodePNG(&buf, img); err != nil {
 		t.Fatalf("encode fixture png: %v", err)
 	}
 	return buf.Bytes()
@@ -383,7 +382,7 @@ func (f *fakeRasterizer) Rasterize(ctx context.Context, _, pngPath string, width
 	f.mu.Lock()
 	f.ctxError = ctx.Err()
 	f.mu.Unlock()
-	return imaging.Save(imaging.New(width, width, color.NRGBA{R: 128, G: 128, B: 128, A: 255}), pngPath)
+	return imgops.SavePNG(imgops.NewGray(width, width, 128), pngPath)
 }
 
 // newPDFTestEngine archives one MediaPDF edition for source "a" and swaps in
@@ -566,7 +565,7 @@ func (f *trackingRasterizer) Rasterize(_ context.Context, _, pngPath string, wid
 	f.mu.Lock()
 	f.current--
 	f.mu.Unlock()
-	return imaging.Save(imaging.New(width, width, color.NRGBA{R: 128, G: 128, B: 128, A: 255}), pngPath)
+	return imgops.SavePNG(imgops.NewGray(width, width, 128), pngPath)
 }
 
 func TestServe_RasterizationsAreGloballyBounded(t *testing.T) {

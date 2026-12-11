@@ -25,8 +25,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"image"
-	"image/color"
-	_ "image/png" // register PNG decoder for image.Decode
+	"image/png"
 	"log/slog"
 	"math"
 	"net/http"
@@ -36,7 +35,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/disintegration/imaging"
 	"golang.org/x/sync/singleflight"
 
 	"github.com/kelchm/broadsheet/internal/archive"
@@ -44,6 +42,7 @@ import (
 	"github.com/kelchm/broadsheet/internal/cache"
 	"github.com/kelchm/broadsheet/internal/catalog"
 	"github.com/kelchm/broadsheet/internal/crop"
+	"github.com/kelchm/broadsheet/internal/imgops"
 	"github.com/kelchm/broadsheet/internal/reconcile"
 	"github.com/kelchm/broadsheet/internal/registry"
 	"github.com/kelchm/broadsheet/internal/render"
@@ -865,7 +864,7 @@ func (p *Engine) serve(ctx context.Context, entry archive.Entry, stale bool, opt
 	if err != nil {
 		return nil, fmt.Errorf("broadsheet: read render: %w", err)
 	}
-	page, _, err := image.Decode(bytes.NewReader(data))
+	page, err := png.Decode(bytes.NewReader(data))
 	if err != nil {
 		return nil, fmt.Errorf("broadsheet: decode render: %w", err)
 	}
@@ -889,7 +888,7 @@ func (p *Engine) serve(ctx context.Context, entry archive.Entry, stale bool, opt
 
 	out := compose(page, opts, master)
 	var buf bytes.Buffer
-	if err := imaging.Encode(&buf, out, imaging.PNG); err != nil {
+	if err := imgops.EncodePNG(&buf, out); err != nil {
 		return nil, fmt.Errorf("broadsheet: encode: %w", err)
 	}
 
@@ -1018,8 +1017,8 @@ func filterSources(all []source.Source, ids []string) []source.Source {
 // given), on a white background with a margin so content never touches the edge.
 // The page is never upscaled past its master resolution. The HTML display page
 // does this in CSS instead and leaves OutputHeight/Fit/MarginPct unset.
-func compose(page image.Image, o RenderOptions, master int) image.Image {
-	white := color.NRGBA{R: 255, G: 255, B: 255, A: 255}
+func compose(page image.Image, o RenderOptions, master int) *image.Gray {
+	const white = 255
 	pageH := page.Bounds().Dy()
 
 	mp := o.MarginPct
@@ -1032,7 +1031,6 @@ func compose(page image.Image, o RenderOptions, master int) image.Image {
 	marginPx := func(basis int) int { return int(math.Round(mp / 100 * float64(basis))) }
 
 	w, h := o.OutputWidth, o.OutputHeight
-	var result image.Image
 	switch {
 	case w > 0 && h > 0:
 		m := marginPx(min(w, h))
@@ -1043,32 +1041,29 @@ func compose(page image.Image, o RenderOptions, master int) image.Image {
 				// Filling would upscale past the master ("never upscaled" is a
 				// documented contract); crop the native-resolution center
 				// region instead, leaving background where the page runs out.
-				result = imaging.PasteCenter(imaging.New(w, h, white),
-					imaging.CropCenter(page, min(boxW, pw), min(boxH, ph)))
-			} else {
-				result = imaging.PasteCenter(imaging.New(w, h, white),
-					imaging.Fill(page, boxW, boxH, imaging.Center, imaging.Lanczos))
+				return imgops.PasteCenter(imgops.NewGray(w, h, white),
+					imgops.CropCenter(page, min(boxW, pw), min(boxH, ph)))
 			}
-		} else {
-			result = imaging.PasteCenter(imaging.New(w, h, white),
-				imaging.Fit(page, boxW, boxH, imaging.Lanczos)) // contain, never upscales
+			return imgops.PasteCenter(imgops.NewGray(w, h, white),
+				imgops.Fill(page, boxW, boxH))
 		}
+		return imgops.PasteCenter(imgops.NewGray(w, h, white),
+			imgops.Fit(page, boxW, boxH)) // contain, never upscales
 	case w > 0:
 		m := marginPx(w)
-		content := imaging.Resize(page, min(max(1, w-2*m), master), 0, imaging.Lanczos)
-		result = imaging.PasteCenter(imaging.New(w, content.Bounds().Dy()+2*m, white), content)
+		content := imgops.Resize(page, min(max(1, w-2*m), master), 0)
+		return imgops.PasteCenter(imgops.NewGray(w, content.Bounds().Dy()+2*m, white), content)
 	case h > 0:
 		m := marginPx(h)
-		content := imaging.Resize(page, 0, min(max(1, h-2*m), pageH), imaging.Lanczos)
-		result = imaging.PasteCenter(imaging.New(content.Bounds().Dx()+2*m, h, white), content)
+		content := imgops.Resize(page, 0, min(max(1, h-2*m), pageH))
+		return imgops.PasteCenter(imgops.NewGray(content.Bounds().Dx()+2*m, h, white), content)
 	default:
 		m := marginPx(master)
 		if m == 0 {
-			return page
+			return imgops.ToGray(page)
 		}
-		result = imaging.PasteCenter(imaging.New(page.Bounds().Dx()+2*m, pageH+2*m, white), page)
+		return imgops.PasteCenter(imgops.NewGray(page.Bounds().Dx()+2*m, pageH+2*m, white), page)
 	}
-	return imaging.Grayscale(result)
 }
 
 func optsOrDefault(opts []RenderOptions) RenderOptions {

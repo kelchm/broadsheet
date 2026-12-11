@@ -10,8 +10,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/disintegration/imaging"
-
+	"github.com/kelchm/broadsheet/internal/imgops"
 	"github.com/kelchm/broadsheet/internal/rasterize"
 	"github.com/kelchm/broadsheet/internal/source"
 )
@@ -45,11 +44,11 @@ func (r *Renderer) Render(ctx context.Context, srcPath string, media source.Medi
 // renderImage decodes an image artifact, grayscales and resizes it to width,
 // and writes the PNG atomically (temp + rename).
 func renderImage(srcPath, dstPath string, width int) error {
-	img, err := imaging.Open(srcPath)
+	img, err := imgops.Open(srcPath)
 	if err != nil {
 		return fmt.Errorf("render: open image %s: %w", srcPath, err)
 	}
-	out := imaging.Resize(imaging.Grayscale(img), width, 0, imaging.Lanczos)
+	out := imgops.Resize(img, width, 0)
 
 	tmp, err := os.CreateTemp(filepath.Dir(dstPath), ".png-*.tmp")
 	if err != nil {
@@ -58,7 +57,7 @@ func renderImage(srcPath, dstPath string, width int) error {
 	tmpName := tmp.Name()
 	defer func() { _ = os.Remove(tmpName) }()
 
-	if err := imaging.Encode(tmp, out, imaging.PNG); err != nil {
+	if err := imgops.EncodePNG(tmp, out); err != nil {
 		_ = tmp.Close()
 		return fmt.Errorf("render: encode: %w", err)
 	}

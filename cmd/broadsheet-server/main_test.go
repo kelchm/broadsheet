@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"encoding/json"
-	"image/color"
 	"io"
 	"log/slog"
 	"net/http"
@@ -14,9 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/disintegration/imaging"
-
 	"github.com/kelchm/broadsheet/internal/archive"
+	"github.com/kelchm/broadsheet/internal/imgops"
 	"github.com/kelchm/broadsheet/internal/source"
 	"github.com/kelchm/broadsheet/pkg/broadsheet"
 )
@@ -30,9 +28,9 @@ func newTestServer(t *testing.T) *httptest.Server {
 	dir := t.TempDir()
 
 	arch := &archive.Store{Root: filepath.Join(dir, "archive")}
-	img := imaging.New(32, 48, color.NRGBA{R: 0, G: 0, B: 0, A: 255})
+	img := imgops.NewGray(32, 48, 0)
 	var buf bytes.Buffer
-	if err := imaging.Encode(&buf, img, imaging.PNG); err != nil {
+	if err := imgops.EncodePNG(&buf, img); err != nil {
 		t.Fatalf("encode fixture: %v", err)
 	}
 	if _, err := arch.Put("a", source.Edition{
@@ -423,9 +421,9 @@ func newStoreBackedServer(t *testing.T, adminToken string) *httptest.Server {
 	dir := t.TempDir()
 
 	arch := &archive.Store{Root: filepath.Join(dir, "archive")}
-	img := imaging.New(32, 48, color.NRGBA{R: 0, G: 0, B: 0, A: 255})
+	img := imgops.NewGray(32, 48, 0)
 	var buf bytes.Buffer
-	if err := imaging.Encode(&buf, img, imaging.PNG); err != nil {
+	if err := imgops.EncodePNG(&buf, img); err != nil {
 		t.Fatalf("encode fixture: %v", err)
 	}
 	if _, err := arch.Put("ny-nyt", source.Edition{
