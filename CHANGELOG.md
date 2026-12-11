@@ -8,8 +8,8 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed: refreshed newspaper catalog
 
-Added 39 Freedom Forum papers that currently serve front pages, taking the
-catalog from 525 to 564. Eleven of them shipped before and were dropped in
+Added 62 Freedom Forum papers that currently publish front pages, taking the
+catalog from 525 to 587. Nineteen of them shipped before and were dropped in
 July; they return under their original IDs, except Jornal do Commercio, whose ID
 is now `bra-pe-jdc` (it was the malformed `bra^pe-jdc`). All are disabled by
 default. No existing entry, default, or enabled flag changes.

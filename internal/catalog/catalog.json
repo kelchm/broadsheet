@@ -68,6 +68,15 @@
   "location": "Fairbanks, Alaska"
  },
  {
+  "id": "al-cch",
+  "name": "The Post Herald",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "AL_CCH"
+  },
+  "location": "Centre, Alabama"
+ },
+ {
   "id": "al-dd",
   "name": "The Decatur Daily",
   "provider": "freedomforum",
@@ -122,6 +131,24 @@
   "location": "Opelika, Alabama"
  },
  {
+  "id": "al-rbn",
+  "name": "The Red Bay News",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "AL_RBN"
+  },
+  "location": "Red Bay, Alabama"
+ },
+ {
+  "id": "al-sml",
+  "name": "The Sand Mountain Leader",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "AL_SML"
+  },
+  "location": "Albertville, Alabama"
+ },
+ {
   "id": "al-td",
   "name": "TimesDaily",
   "provider": "freedomforum",
@@ -149,6 +176,15 @@
   "location": "Little Rock, Arkansas"
  },
  {
+  "id": "ar-cn",
+  "name": "The Courier",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "AR_CN"
+  },
+  "location": "Russellville, Arkansas"
+ },
+ {
   "id": "ar-hsvv",
   "name": "Hot Springs Village Voice",
   "provider": "freedomforum",
@@ -156,6 +192,15 @@
    "prefix": "AR_HSVV"
   },
   "location": "Hot Springs Village, Arkansas"
+ },
+ {
+  "id": "ar-lcd",
+  "name": "Log Cabin Democrat",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "AR_LCD"
+  },
+  "location": "Conway, Arkansas"
  },
  {
   "id": "ar-sr",
@@ -266,6 +311,15 @@
   "location": "Phoenix, Arizona"
  },
  {
+  "id": "az-cvr",
+  "name": "Chino Valley Review",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "AZ_CVR"
+  },
+  "location": "Chino Valley, Arizona"
+ },
+ {
   "id": "bel-dm",
   "name": "De Morgen",
   "provider": "freedomforum",
@@ -327,6 +381,15 @@
    "prefix": "BRA^PE_JDC"
   },
   "location": "Recife, Brazil"
+ },
+ {
+  "id": "ca-ark",
+  "name": "The Ark",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "CA_ARK"
+  },
+  "location": "Tiburon, California"
  },
  {
   "id": "ca-db",
@@ -653,6 +716,15 @@
   "location": "Toronto, Canada"
  },
  {
+  "id": "can-tmg",
+  "name": "The Macleod Gazette",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "CAN_TMG"
+  },
+  "location": "Fort Macleod, Canada"
+ },
+ {
   "id": "can-tp",
   "name": "The Province",
   "provider": "freedomforum",
@@ -768,6 +840,15 @@
    "prefix": "CO_TG"
   },
   "location": "Colorado Springs, Colorado"
+ },
+ {
+  "id": "co-tj",
+  "name": "The Journal",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "CO_TJ"
+  },
+  "location": "Cortez, Colorado"
  },
  {
   "id": "col-eu",
@@ -1189,6 +1270,15 @@
    "prefix": "FL_SS"
   },
   "location": "Ft. Lauderdale, Florida"
+ },
+ {
+  "id": "fl-tb",
+  "name": "TBT*",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "FL_TB"
+  },
+  "location": "St. Petersburg, Florida"
  },
  {
   "id": "fl-td",
@@ -1695,6 +1785,15 @@
   "location": "Elkhart, Indiana"
  },
  {
+  "id": "in-ft",
+  "name": "Frankfort Times",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "IN_FT"
+  },
+  "location": "Frankfort, Indiana"
+ },
+ {
   "id": "in-gdn",
   "name": "Greensburg Daily News",
   "provider": "freedomforum",
@@ -1767,6 +1866,15 @@
   "location": "Mumbai, India"
  },
  {
+  "id": "in-pd",
+  "name": "Plain Dealer",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "IN_PD"
+  },
+  "location": "Wabash, Indiana"
+ },
+ {
   "id": "in-pha",
   "name": "Pharos-Tribune",
   "provider": "freedomforum",
@@ -1819,6 +1927,15 @@
    "prefix": "IN_SP"
   },
   "location": "Muncie, Indiana"
+ },
+ {
+  "id": "in-tct",
+  "name": "The Courier-Times",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "IN_TCT"
+  },
+  "location": "New Castle, Indiana"
  },
  {
   "id": "in-tm",
@@ -2730,6 +2847,15 @@
   "location": "Jackson, Mississippi"
  },
  {
+  "id": "ms-gc",
+  "name": "The Greenwood Commonwealth",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "MS_GC"
+  },
+  "location": "Greenwood, Mississippi"
+ },
+ {
   "id": "ms-ha",
   "name": "Hattiesburg American",
   "provider": "freedomforum",
@@ -2746,6 +2872,15 @@
    "prefix": "MS_SH"
   },
   "location": "Biloxi, Mississippi"
+ },
+ {
+  "id": "mt-be",
+  "name": "Bigfork Eagle",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "MT_BE"
+  },
+  "location": "Bigfork, Montana"
  },
  {
   "id": "mt-dil",
@@ -2766,6 +2901,15 @@
   "location": "Great Falls, Montana"
  },
  {
+  "id": "mt-hhn",
+  "name": "Hungry Horse News",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "MT_HHN"
+  },
+  "location": "Columbia Falls, Montana"
+ },
+ {
   "id": "mt-ir",
   "name": "Independent Record",
   "provider": "freedomforum",
@@ -2773,6 +2917,15 @@
    "prefix": "MT_IR"
   },
   "location": "Helena, Montana"
+ },
+ {
+  "id": "mt-mi",
+  "name": "Mineral Independent",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "MT_MI"
+  },
+  "location": "Superior, Montana"
  },
  {
   "id": "mt-mis",
@@ -2800,6 +2953,24 @@
    "prefix": "MT_RR"
   },
   "location": "Hamilton, Montana"
+ },
+ {
+  "id": "mt-vp",
+  "name": "Clark Fork Valley Press",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "MT_VP"
+  },
+  "location": "Plains, Montana"
+ },
+ {
+  "id": "mt-wp",
+  "name": "Whitefish Pilot",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "MT_WP"
+  },
+  "location": "Whitefish, Montana"
  },
  {
   "id": "nc-act",
@@ -3601,6 +3772,15 @@
    "prefix": "OH_LEG"
   },
   "location": "Lancaster, Ohio"
+ },
+ {
+  "id": "oh-ln",
+  "name": "The Lima News",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "OH_LN"
+  },
+  "location": "Lima, Ohio"
  },
  {
   "id": "oh-mnj",
@@ -4619,6 +4799,15 @@
   "location": "Texarkana, Texas"
  },
  {
+  "id": "tx-thn",
+  "name": "The Henderson News",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "TX_THN"
+  },
+  "location": "Henderson, Texas"
+ },
+ {
   "id": "tx-tmt",
   "name": "Tyler Morning Telegraph",
   "provider": "freedomforum",
@@ -4934,6 +5123,15 @@
   "location": "Chippewa Falls, Wisconsin"
  },
  {
+  "id": "wi-dcn",
+  "name": "The Dunn County News",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "WI_DCN"
+  },
+  "location": "Menomonie, Wisconsin"
+ },
+ {
   "id": "wi-dt",
   "name": "Daily Tribune",
   "provider": "freedomforum",
@@ -5067,6 +5265,15 @@
    "prefix": "WV_RH"
   },
   "location": "Beckley, West Virginia"
+ },
+ {
+  "id": "wv-twv",
+  "name": "Times West Virginian",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "WV_TWV"
+  },
+  "location": "Fairmont, West Virginia"
  },
  {
   "id": "wy-cst",
