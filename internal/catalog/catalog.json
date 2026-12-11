@@ -230,6 +230,15 @@
   "location": "Vorarlberg, Austria"
  },
  {
+  "id": "aut-sn",
+  "name": "Salzburger Nachrichten",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "AUT_SN"
+  },
+  "location": "Salzburg, Austria"
+ },
+ {
   "id": "aut-vn",
   "name": "Vorarlberger Nachrichten",
   "provider": "freedomforum",
@@ -309,6 +318,15 @@
    "prefix": "BRA_OE"
   },
   "location": "S\u00e3o Paulo, Brazil"
+ },
+ {
+  "id": "bra-pe-jdc",
+  "name": "Jornal do Commercio",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "BRA^PE_JDC"
+  },
+  "location": "Recife, Brazil"
  },
  {
   "id": "ca-db",
@@ -480,6 +498,24 @@
    "prefix": "CA_SB"
   },
   "location": "Sacramento, California"
+ },
+ {
+  "id": "ca-sc",
+  "name": "The Salinas Californian",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "CA_SC"
+  },
+  "location": "Salinas, California"
+ },
+ {
+  "id": "ca-sdut",
+  "name": "The San Diego Union-Tribune",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "CA_SDUT"
+  },
+  "location": "San Diego, California"
  },
  {
   "id": "ca-sgvt",
@@ -966,6 +1002,15 @@
   "location": "Suva, Fiji"
  },
  {
+  "id": "fl-ccc",
+  "name": "Citrus County Chronicle",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "FL_CCC"
+  },
+  "location": "Crystal River, Florida"
+ },
+ {
   "id": "fl-dbnj",
   "name": "The Daytona Beach News-Journal",
   "provider": "freedomforum",
@@ -1081,6 +1126,15 @@
    "prefix": "FL_OS"
   },
   "location": "Orlando, Florida"
+ },
+ {
+  "id": "fl-pbdn",
+  "name": "Palm Beach Daily News",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "FL_PBDN"
+  },
+  "location": "Palm Beach, Florida"
  },
  {
   "id": "fl-pbp",
@@ -1452,6 +1506,15 @@
   "location": "Danville, Illinois"
  },
  {
+  "id": "il-dh",
+  "name": "Daily Herald",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "IL_DH"
+  },
+  "location": "Suburban Chicago, Illinois"
+ },
+ {
   "id": "il-dhr",
   "name": "Decatur Herald & Review",
   "provider": "freedomforum",
@@ -1459,6 +1522,15 @@
    "prefix": "IL_DHR"
   },
   "location": "Decatur, Illinois"
+ },
+ {
+  "id": "il-dl",
+  "name": "Daily Ledger",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "IL_DL"
+  },
+  "location": "Canton, Illinois"
  },
  {
   "id": "il-ds",
@@ -1524,6 +1596,15 @@
   "location": "Waukegan, Illinois"
  },
  {
+  "id": "il-mcv",
+  "name": "McDonough County Voice",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "IL_MCV"
+  },
+  "location": "Macomb, Illinois"
+ },
+ {
   "id": "il-ns",
   "name": "The Naperville Sun",
   "provider": "freedomforum",
@@ -1542,6 +1623,15 @@
   "location": "Pontiac, Illinois"
  },
  {
+  "id": "il-pdt",
+  "name": "Pekin Daily Times",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "IL_PDT"
+  },
+  "location": "Pekin, Illinois"
+ },
+ {
   "id": "il-rm",
   "name": "The Register-Mail",
   "provider": "freedomforum",
@@ -1558,6 +1648,15 @@
    "prefix": "IL_RRS"
   },
   "location": "Rockford, Illinois"
+ },
+ {
+  "id": "il-sc",
+  "name": "Star Courier",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "IL_SC"
+  },
+  "location": "Kewanee, Illinois"
  },
  {
   "id": "il-sjr",
@@ -1585,6 +1684,15 @@
    "prefix": "IN_ECP"
   },
   "location": "Evansville, Indiana"
+ },
+ {
+  "id": "in-et",
+  "name": "The Elkhart Truth",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "IN_ET"
+  },
+  "location": "Elkhart, Indiana"
  },
  {
   "id": "in-gdn",
@@ -1639,6 +1747,15 @@
    "prefix": "IN_KT"
   },
   "location": "Kokomo, Indiana"
+ },
+ {
+  "id": "in-lchd",
+  "name": "La Porte County Herald-Dispatch",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "IN_LCHD"
+  },
+  "location": "Michigan City, Indiana"
  },
  {
   "id": "in-nsda",
@@ -1821,6 +1938,15 @@
   "location": "Jerusalem, Israel"
  },
  {
+  "id": "isr-ya",
+  "name": "Yedioth Ahronoth",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "ISR_YA"
+  },
+  "location": "Israel"
+ },
+ {
   "id": "ita-ls",
   "name": "La Stampa",
   "provider": "freedomforum",
@@ -1846,6 +1972,15 @@
    "prefix": "KS_HN"
   },
   "location": "Hutchinson, Kansas"
+ },
+ {
+  "id": "ks-ljw",
+  "name": "Lawrence Journal-World",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "KS_LJW"
+  },
+  "location": "Lawrence, Kansas"
  },
  {
   "id": "ks-sj",
@@ -2406,6 +2541,24 @@
   "location": "Hillsdale, Michigan"
  },
  {
+  "id": "mi-hp",
+  "name": "The Herald-Palladium",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "MI_HP"
+  },
+  "location": "St. Joseph, Michigan"
+ },
+ {
+  "id": "mi-hs",
+  "name": "The Holland Sentinel",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "MI_HS"
+  },
+  "location": "Holland, Michigan"
+ },
+ {
   "id": "mi-jcp",
   "name": "Jackson Citizen Patriot",
   "provider": "freedomforum",
@@ -2422,6 +2575,15 @@
    "prefix": "MI_KG"
   },
   "location": "Kalamazoo, Michigan"
+ },
+ {
+  "id": "mi-ldpa",
+  "name": "Livingston Daily Press & Argus",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "MI_LDPA"
+  },
+  "location": "Howell, Michigan"
  },
  {
   "id": "mi-lsj",
@@ -2584,6 +2746,15 @@
    "prefix": "MS_SH"
   },
   "location": "Biloxi, Mississippi"
+ },
+ {
+  "id": "mt-dil",
+  "name": "Daily Inter Lake",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "MT_DIL"
+  },
+  "location": "Kalispell, Montana"
  },
  {
   "id": "mt-gft",
@@ -2892,6 +3063,15 @@
   "location": "Dover, New Hampshire"
  },
  {
+  "id": "nh-lds",
+  "name": "The Laconia Daily Sun",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "NH_LDS"
+  },
+  "location": "Laconia, New Hampshire"
+ },
+ {
   "id": "nh-ph",
   "name": "Portsmouth Herald",
   "provider": "freedomforum",
@@ -2926,6 +3106,15 @@
    "prefix": "NJ_APP"
   },
   "location": "Neptune, New Jersey"
+ },
+ {
+  "id": "nj-bct",
+  "name": "Burlington County Times",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "NJ_BCT"
+  },
+  "location": "Willingboro, New Jersey"
  },
  {
   "id": "nj-cn",
@@ -2980,6 +3169,15 @@
    "prefix": "NJ_HNT"
   },
   "location": "East Brunswick, New Jersey"
+ },
+ {
+  "id": "nj-njh",
+  "name": "New Jersey Herald",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "NJ_NJH"
+  },
+  "location": "Newton, New Jersey"
  },
  {
   "id": "nj-pac",
@@ -3043,6 +3241,15 @@
    "prefix": "NM_SFNM"
   },
   "location": "Santa Fe, New Mexico"
+ },
+ {
+  "id": "nm-tcr",
+  "name": "The Tri-City Record",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "NM_TCR"
+  },
+  "location": "Farmington, New Mexico"
  },
  {
   "id": "nv-edfp",
@@ -3124,6 +3331,24 @@
    "prefix": "NY_ETCNY"
   },
   "location": "New York, New York"
+ },
+ {
+  "id": "ny-etts",
+  "name": "The Spectator",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "NY_ETTS"
+  },
+  "location": "Hornell, New York"
+ },
+ {
+  "id": "ny-htt",
+  "name": "Times Telegram",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "NY_HTT"
+  },
+  "location": "Herkimer, New York"
  },
  {
   "id": "ny-ij",
@@ -3252,6 +3477,15 @@
   "location": "Albany, New York"
  },
  {
+  "id": "ny-wdt",
+  "name": "Watertown Daily Times",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "NY_WDT"
+  },
+  "location": "Watertown, New York"
+ },
+ {
   "id": "ny-wjny",
   "name": "World Journal - New York",
   "provider": "freedomforum",
@@ -3333,6 +3567,15 @@
   "location": "Cleveland, Ohio"
  },
  {
+  "id": "oh-ddn",
+  "name": "Dayton Daily News",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "OH_DDN"
+  },
+  "location": "Dayton, Ohio"
+ },
+ {
   "id": "oh-dr",
   "name": "The Daily Record",
   "provider": "freedomforum",
@@ -3340,6 +3583,15 @@
    "prefix": "OH_DR"
   },
   "location": "Wooster, Ohio"
+ },
+ {
+  "id": "oh-jn",
+  "name": "Journal-News",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "OH_JN"
+  },
+  "location": "Hamilton, Ohio"
  },
  {
   "id": "oh-leg",
@@ -3414,6 +3666,15 @@
   "location": "Canton, Ohio"
  },
  {
+  "id": "oh-sns",
+  "name": "Springfield News-Sun",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "OH_SNS"
+  },
+  "location": "Springfield, Ohio"
+ },
+ {
   "id": "oh-tb",
   "name": "The Blade",
   "provider": "freedomforum",
@@ -3421,6 +3682,15 @@
    "prefix": "OH_TB"
   },
   "location": "Toledo, Ohio"
+ },
+ {
+  "id": "oh-tf",
+  "name": "Telegraph-Forum",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "OH_TF"
+  },
+  "location": "Bucyrus, Ohio"
  },
  {
   "id": "oh-ti",
@@ -3513,6 +3783,24 @@
   "location": "Altoona, Pennsylvania"
  },
  {
+  "id": "pa-bcct",
+  "name": "Bucks County Courier Times",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "PA_BCCT"
+  },
+  "location": "Levittown, Pennsylvania"
+ },
+ {
+  "id": "pa-bct",
+  "name": "Beaver County Times",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "PA_BCT"
+  },
+  "location": "Bridgewater, Pennsylvania"
+ },
+ {
   "id": "pa-cpo",
   "name": "Chambersburg Public Opinion",
   "provider": "freedomforum",
@@ -3538,6 +3826,15 @@
    "prefix": "PA_DA"
   },
   "location": "Somerset, Pennsylvania"
+ },
+ {
+  "id": "pa-ecl",
+  "name": "Ellwood City Ledger",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "PA_ECL"
+  },
+  "location": "Ellwood City, Pennsylvania"
  },
  {
   "id": "pa-etn",
@@ -3637,6 +3934,15 @@
    "prefix": "PA_TD"
   },
   "location": "Johnstown, Pennsylvania"
+ },
+ {
+  "id": "pa-ti",
+  "name": "The Intelligencer",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "PA_TI"
+  },
+  "location": "Doylestown, Pennsylvania"
  },
  {
   "id": "pa-trw",
@@ -3953,6 +4259,15 @@
   "location": "Lleida, Spain"
  },
  {
+  "id": "swe-dn",
+  "name": "Dagens Nyheter",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "SWE_DN"
+  },
+  "location": "Stockholm, Sweden"
+ },
+ {
   "id": "swe-ex",
   "name": "Expressen",
   "provider": "freedomforum",
@@ -4007,6 +4322,15 @@
   "location": "Chattanooga, Tennessee"
  },
  {
+  "id": "tn-dh",
+  "name": "The Daily Herald",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "TN_DH"
+  },
+  "location": "Columbia, Tennessee"
+ },
+ {
   "id": "tn-dnj",
   "name": "The Daily News Journal",
   "provider": "freedomforum",
@@ -4041,6 +4365,15 @@
    "prefix": "TN_LC"
   },
   "location": "Clarksville, Tennessee"
+ },
+ {
+  "id": "tn-or",
+  "name": "The Oak Ridger",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "TN_OR"
+  },
+  "location": "Oak Ridge, Tennessee"
  },
  {
   "id": "tn-tt",
@@ -4457,6 +4790,15 @@
   "location": "Richmond, Virginia"
  },
  {
+  "id": "va-tpi",
+  "name": "The Progress-Index",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "VA_TPI"
+  },
+  "location": "Petersburg, Virginia"
+ },
+ {
   "id": "va-trt",
   "name": "The Roanoke Times",
   "provider": "freedomforum",
@@ -4491,6 +4833,15 @@
    "prefix": "WA_BH"
   },
   "location": "Bellingham, Washington"
+ },
+ {
+  "id": "wa-cbh",
+  "name": "Columbia Basin Herald",
+  "provider": "freedomforum",
+  "config": {
+   "prefix": "WA_CBH"
+  },
+  "location": "Moses Lake, Washington"
  },
  {
   "id": "wa-col",
