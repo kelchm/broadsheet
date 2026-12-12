@@ -7,7 +7,7 @@
 # trixie (not bookworm), matching docker/Dockerfile: go-fitz's prebuilt arm64
 # MuPDF lib needs glibc >= 2.38, and this container builds linux/arm64 on
 # Apple Silicon hosts.
-FROM golang:1.26-trixie@sha256:6528405cc3bc8f204383389e66fe5f3c4e436d1a1a02f154a8ea2d133fe34163
+FROM golang:1.27-trixie@sha256:0927a69e8e51ee2a7c8a9eebd81faf0dc9b363f3192a7e84f8c9b41635565f3c
 
 ARG DEBIAN_FRONTEND=noninteractive
 

@@ -1,6 +1,6 @@
 module github.com/kelchm/broadsheet
 
-go 1.26.12
+go 1.27.5
 
 require (
 	github.com/caarlos0/env/v11 v11.4.2
