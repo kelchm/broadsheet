@@ -1,5 +1,5 @@
 [tools]
-go = "1.26.12"
+go = "1.27.5"
 
 # Anyone with mise installed gets the right Go version automatically
 # by cd-ing into this directory. See https://mise.jdx.dev for install.
