@@ -740,6 +740,9 @@ func TestNew_RetentionValidationAndDecoupling(t *testing.T) {
 		if err := p.store.RecordPoll("a", now.AddDate(0, 0, -60)); err != nil {
 			t.Fatal(err)
 		}
+		if err := p.store.RecordPoll("a", now.AddDate(0, 0, -20)); err != nil {
+			t.Fatal(err)
+		}
 		if err := p.store.RecordPoll("a", now); err != nil {
 			t.Fatal(err)
 		}
@@ -759,6 +762,9 @@ func TestNew_RetentionValidationAndDecoupling(t *testing.T) {
 		}
 		if n, err := p.store.PruneFetchEvents(30*24*time.Hour, now); err != nil || n != 0 {
 			t.Errorf("fetch_events should stay bounded at 30d; remaining prunable = %d, err = %v", n, err)
+		}
+		if n, err := p.store.PruneFetchEvents(14*24*time.Hour, now); err != nil || n != 1 {
+			t.Errorf("20-day-old poll should have survived 30d prune; prunable at 14d = %d, err = %v", n, err)
 		}
 	})
 
@@ -834,8 +840,9 @@ func TestDiskCache_LRUEvictionTempCleanupAndVariantFastPath(t *testing.T) {
 		// p2 must be evicted instead of p1, even though p1's file mtime is older.
 		c := newRenderCache(root, 200)
 		c.touch(p1, now.Add(-10*time.Minute))
+		c.pin(p3)
 
-		removed, err := c.evict(p3, now)
+		removed, err := c.evict(now)
 		if err != nil {
 			t.Fatalf("evict: %v", err)
 		}
@@ -854,16 +861,24 @@ func TestDiskCache_LRUEvictionTempCleanupAndVariantFastPath(t *testing.T) {
 			}
 		}
 
-		// Even when a single file exceeds maxBytes, keepPath is never evicted.
+		// Even when a single file exceeds maxBytes, a pinned path is never evicted.
 		cTiny := newRenderCache(root, 10)
-		if _, err := cTiny.evict(p3, now); err != nil {
-			t.Fatalf("evict keepPath: %v", err)
+		cTiny.pin(p3)
+		if _, err := cTiny.evict(now); err != nil {
+			t.Fatalf("evict pinned: %v", err)
 		}
 		if _, err := os.Stat(p3); err != nil {
-			t.Errorf("keepPath must never be evicted: %v", err)
+			t.Errorf("pinned path must never be evicted: %v", err)
 		}
 		if _, err := os.Stat(p1); !os.IsNotExist(err) {
 			t.Error("p1 should have been evicted under tiny budget")
+		}
+		cTiny.unpin(p3)
+		if _, err := cTiny.evict(now); err != nil {
+			t.Fatalf("evict after unpin: %v", err)
+		}
+		if _, err := os.Stat(p3); !os.IsNotExist(err) {
+			t.Error("p3 should be evicted once unpinned under tiny budget")
 		}
 	})
 
@@ -1177,5 +1192,119 @@ func TestServe_ImmediateArchiveOverwriteInvalidatesCaches(t *testing.T) {
 	}
 	if second.ETag == first.ETag {
 		t.Errorf("ETag stayed %s after immediate overwrite", second.ETag)
+	}
+}
+
+func TestNew_NormalizesCacheDirWithSymlinkParent(t *testing.T) {
+	// If CacheDir contains <symlink>/../cache, New must normalize it once so
+	// MkdirAll, serve(), and diskCache.evict() all address the same directory.
+	base := t.TempDir()
+	srvDir := filepath.Join(base, "srv")
+	mntChild := filepath.Join(base, "mnt", "child")
+	if err := os.MkdirAll(srvDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(mntChild, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(mntChild, filepath.Join(srvDir, "alias")); err != nil {
+		t.Fatal(err)
+	}
+
+	dataDir := t.TempDir()
+	arch := &archive.Store{Root: filepath.Join(dataDir, "archive")}
+	d1 := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	d2 := time.Date(2026, 6, 2, 0, 0, 0, 0, time.UTC)
+	for _, d := range []time.Time{d1, d2} {
+		if _, err := arch.Put("a", source.Edition{
+			Date: d, Media: source.MediaImage, Data: uniformPNG(t, 0),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rawCacheDir := filepath.Join(srvDir, "alias") + string(filepath.Separator) + ".." + string(filepath.Separator) + "cache"
+	p, err := New(Config{
+		DataDir:       dataDir,
+		CacheDir:      rawCacheDir,
+		CacheMaxBytes: 1,
+		Width:         64,
+		Sources:       []Source{{ID: "a", DisplayName: "A"}},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	if _, err := p.RenderEdition(context.Background(), "a", d1); err != nil {
+		t.Fatalf("render d1: %v", err)
+	}
+	if _, err := p.RenderEdition(context.Background(), "a", d2); err != nil {
+		t.Fatalf("render d2: %v", err)
+	}
+	// Eviction must see the same directory serve() wrote to, so d1 is gone and d2 remains.
+	if _, err := os.Stat(filepath.Join(srvDir, "cache", "a", "20260601.w64.png")); !os.IsNotExist(err) {
+		t.Errorf("d1 master in normalized cache dir should have been evicted; stat err = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(srvDir, "cache", "a", "20260602.w64.png")); err != nil {
+		t.Errorf("d2 master should exist in normalized cache dir: %v", err)
+	}
+}
+
+func TestServe_PinnedMastersSurviveConcurrentEvictionUnderTinyBudget(t *testing.T) {
+	// Multiple concurrent renders of different editions (plus singleflight
+	// waiters) under CacheMaxBytes: 1 must all open their rendered master
+	// cleanly because each caller pins its path until os.Open succeeds.
+	dataDir := t.TempDir()
+	cacheDir := t.TempDir()
+	arch := &archive.Store{Root: filepath.Join(dataDir, "archive")}
+	dates := []time.Time{
+		time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC),
+		time.Date(2026, 6, 2, 0, 0, 0, 0, time.UTC),
+		time.Date(2026, 6, 3, 0, 0, 0, 0, time.UTC),
+		time.Date(2026, 6, 4, 0, 0, 0, 0, time.UTC),
+	}
+	for _, d := range dates {
+		if _, err := arch.Put("a", source.Edition{
+			Date: d, Media: source.MediaPDF, Data: []byte("%PDF-fake"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, err := New(Config{
+		DataDir:       dataDir,
+		CacheDir:      cacheDir,
+		CacheMaxBytes: 1,
+		Width:         64,
+		Sources:       []Source{{ID: "a", DisplayName: "A"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+	p.renderer.Rasterizer = &fakeRasterizer{delay: 10 * time.Millisecond}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, len(dates)*3)
+	for _, d := range dates {
+		for range 3 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				res, err := p.RenderEdition(context.Background(), "a", d)
+				if err != nil {
+					errs <- err
+					return
+				}
+				if len(res.Image) == 0 {
+					errs <- os.ErrInvalid
+				}
+			}()
+		}
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Errorf("concurrent render under tiny budget failed: %v", err)
 	}
 }

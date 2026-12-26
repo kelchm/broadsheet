@@ -173,7 +173,8 @@ func TestReconcileOnce_DecoupledRetentions(t *testing.T) {
 	arch := &archive.Store{Root: filepath.Join(dir, "archive")}
 	now := time.Date(2026, 6, 30, 12, 0, 0, 0, time.UTC)
 
-	// Seed an ancient archived PDF (2 years old) and two fetch events (45d + today).
+	// Seed an ancient archived PDF (2 years old) and three fetch events:
+	// 45d (prunable at 30d), 20d (survives 30d, would be pruned at 14d), and today.
 	if _, err := arch.Put("ny-nyt", source.Edition{
 		Date:  time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC),
 		Media: source.MediaPDF, Data: []byte("%PDF-old"),
@@ -181,6 +182,9 @@ func TestReconcileOnce_DecoupledRetentions(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := st.RecordPoll("ny-nyt", now.AddDate(0, 0, -45)); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordPoll("ny-nyt", now.AddDate(0, 0, -20)); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.RecordPoll("ny-nyt", now); err != nil {
@@ -207,8 +211,11 @@ func TestReconcileOnce_DecoupledRetentions(t *testing.T) {
 	if !cachePrunedAt.Equal(now) {
 		t.Errorf("PruneCacheFn called with %v, want %v", cachePrunedAt, now)
 	}
-	// Verify the 45-day-old poll event was pruned (a second prune at 30d deletes 0).
+	// Verify the 45-day-old poll was pruned while the 20-day-old poll survived 30d.
 	if n, err := st.PruneFetchEvents(30*24*time.Hour, now); err != nil || n != 0 {
 		t.Errorf("old fetch_events should already have been pruned; remaining prunable = %d, err = %v", n, err)
+	}
+	if n, err := st.PruneFetchEvents(14*24*time.Hour, now); err != nil || n != 1 {
+		t.Errorf("20-day-old poll should have survived 30d prune; prunable at 14d = %d, err = %v", n, err)
 	}
 }

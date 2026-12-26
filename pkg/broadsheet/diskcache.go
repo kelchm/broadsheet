@@ -20,6 +20,7 @@ type renderCache struct {
 
 	mu       sync.Mutex
 	lastUsed map[string]time.Time
+	pins     map[string]int
 }
 
 func newRenderCache(root string, maxBytes int64) *renderCache {
@@ -27,6 +28,7 @@ func newRenderCache(root string, maxBytes int64) *renderCache {
 		root:     root,
 		maxBytes: maxBytes,
 		lastUsed: make(map[string]time.Time),
+		pins:     make(map[string]int),
 	}
 }
 
@@ -37,6 +39,34 @@ func (c *renderCache) touch(path string, at time.Time) {
 	c.mu.Unlock()
 }
 
+// pin protects path from eviction until a matching unpin call. Refcounted so
+// concurrent callers (including singleflight waiters) each hold protection
+// until they have opened their own file descriptor.
+func (c *renderCache) pin(path string) {
+	p := filepath.Clean(path)
+	c.mu.Lock()
+	c.pins[p]++
+	c.mu.Unlock()
+}
+
+func (c *renderCache) unpin(path string) {
+	p := filepath.Clean(path)
+	c.mu.Lock()
+	if n := c.pins[p]; n <= 1 {
+		delete(c.pins, p)
+	} else {
+		c.pins[p] = n - 1
+	}
+	c.mu.Unlock()
+}
+
+func (c *renderCache) isPinned(cleanPath string) bool {
+	c.mu.Lock()
+	pinned := c.pins[cleanPath] > 0
+	c.mu.Unlock()
+	return pinned
+}
+
 type cacheFile struct {
 	path string
 	size int64
@@ -45,17 +75,14 @@ type cacheFile struct {
 
 // evict removes orphaned atomic-write temp files (.*.tmp older than 24h) and
 // trims cached .png files down to maxBytes, evicting least-recently-used files
-// first. keepPath (when non-empty) is never evicted so a freshly rendered
-// master remains available to its caller even if it exceeds maxBytes.
+// first. Any currently pinned path is skipped so in-flight renders remain
+// available until every waiter opens its own descriptor, even if a single
+// master exceeds maxBytes.
 //
 // Callers serialize evict with master writes (under Engine.renderSem).
-func (c *renderCache) evict(keepPath string, now time.Time) (int, error) {
+func (c *renderCache) evict(now time.Time) (int, error) {
 	if c.root == "" {
 		return 0, nil
-	}
-	keep := ""
-	if keepPath != "" {
-		keep = filepath.Clean(keepPath)
 	}
 	tmpCutoff := now.Add(-24 * time.Hour)
 
@@ -133,7 +160,7 @@ func (c *renderCache) evict(keepPath string, now time.Time) (int, error) {
 			if totalBytes <= c.maxBytes {
 				break
 			}
-			if cf.path == keep {
+			if c.isPinned(cf.path) {
 				continue
 			}
 			if os.Remove(cf.path) == nil {

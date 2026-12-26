@@ -212,7 +212,9 @@ func parseSupersededDate(name string) (time.Time, bool) {
 	if !ok || len(dayStr) != len(dateLayout) || len(suffix) == 0 {
 		return time.Time{}, false
 	}
-	partA, partB, hasDash := strings.Cut(suffix, "-")
+	// UnixNano timestamps may be negative for pre-1970 mtimes (e.g. "-1000-1").
+	rest := strings.TrimPrefix(suffix, "-")
+	partA, partB, hasDash := strings.Cut(rest, "-")
 	if !allDigits(partA) || (hasDash && !allDigits(partB)) {
 		return time.Time{}, false
 	}

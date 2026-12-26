@@ -338,6 +338,33 @@ func TestPut_ReplacementAdvancesMtime(t *testing.T) {
 	}
 }
 
+func TestPrune_RemovesNegativeTimestampSupersededRevision(t *testing.T) {
+	s := &Store{Root: t.TempDir()}
+	e1, err := s.Put("legacy", ed("2026-06-10", "old-v1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	preEpoch := time.Date(1969, 12, 31, 23, 59, 59, 0, time.UTC)
+	if err := os.Chtimes(e1.Path, preEpoch, preEpoch); err != nil {
+		t.Fatal(err)
+	}
+	// Overwriting emits a negative UnixNano revision filename (20260610.-1000000000.pdf).
+	if _, err := s.Put("legacy", ed("2026-06-10", "old-v2")); err != nil {
+		t.Fatal(err)
+	}
+
+	removed, err := s.Prune(14*24*time.Hour, mustDay("2026-06-30"))
+	if err != nil {
+		t.Fatalf("Prune: %v", err)
+	}
+	if removed != 2 {
+		t.Errorf("removed = %d, want 2 (canonical + pre-epoch revision)", removed)
+	}
+	if _, err := os.Stat(filepath.Join(s.Root, "legacy")); !os.IsNotExist(err) {
+		t.Errorf("emptied source dir should be reclaimed after pruning negative-timestamp revision; err = %v", err)
+	}
+}
+
 func TestPrune_NonPositiveDisablesPruning(t *testing.T) {
 	s := &Store{Root: t.TempDir()}
 	_, _ = s.Put("ny-nyt", ed("2020-01-01", "ancient"))

@@ -336,6 +336,7 @@ func New(cfg Config) (*Engine, error) {
 	if cacheDir == "" {
 		cacheDir = filepath.Join(cfg.DataDir, "cache")
 	}
+	cacheDir = filepath.Clean(cacheDir)
 	if err := checkDisjointDirs(archiveDir, cacheDir); err != nil {
 		return nil, err
 	}
@@ -440,7 +441,7 @@ func (p *Engine) pruneDiskCache(ctx context.Context, now time.Time) (int, error)
 	case <-ctx.Done():
 		return 0, ctx.Err()
 	}
-	return p.diskCache.evict("", now)
+	return p.diskCache.evict(now)
 }
 
 // resolveArchiveRetention validates Config.ArchiveDays: 0 (ArchiveForever)
@@ -1057,10 +1058,14 @@ func (p *Engine) serve(ctx context.Context, entry archive.Entry, stale bool, opt
 }
 
 // openCachedMaster renders the master PNG into the cache when missing or stale
-// and returns an open file handle plus its FileInfo. Holding the open file
-// keeps stat and read coherent even if a concurrent cache prune removes an old
-// edition's PNG; a single retry covers a prune landing between render and open.
+// and returns an open file handle plus its FileInfo. Pinning pngPath for the
+// duration of openCachedMaster prevents concurrent evictions from removing the
+// file before every caller (including singleflight waiters) opens its own fd;
+// holding the open fd then keeps stat and read immune to subsequent eviction.
 func (p *Engine) openCachedMaster(ctx context.Context, entry archive.Entry, pngPath string, master int) (*os.File, os.FileInfo, error) {
+	p.diskCache.pin(pngPath)
+	defer p.diskCache.unpin(pngPath)
+
 	for attempt := range 2 {
 		if !renderCacheFresh(pngPath, entry.Path) {
 			if _, err, _ := p.renderSF.Do(pngPath, func() (any, error) {
@@ -1094,7 +1099,7 @@ func (p *Engine) openCachedMaster(ctx context.Context, entry archive.Entry, pngP
 				}
 				now := p.now()
 				p.diskCache.touch(pngPath, now)
-				if _, evictErr := p.diskCache.evict(pngPath, now); evictErr != nil {
+				if _, evictErr := p.diskCache.evict(now); evictErr != nil {
 					p.cfg.Logger.Warn("render cache evict failed", "err", evictErr)
 				}
 				return nil, nil
