@@ -9,9 +9,6 @@ package reconcile
 import (
 	"context"
 	"log/slog"
-	"os"
-	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/kelchm/broadsheet/internal/archive"
@@ -49,14 +46,22 @@ type Reconciler struct {
 	Archive   *archive.Store
 	Store     StateStore
 	Deps      source.Deps
-	Retention time.Duration
-	Interval  time.Duration
-	Logger    *slog.Logger
 
-	// CacheDir is the disposable render cache; if set, cached PNGs are pruned
-	// on the same retention as the archive (they are worthless once their
-	// artifact is gone).
-	CacheDir string
+	// ArchiveRetention bounds how long archived editions (source PDFs) are
+	// kept. Non-positive disables archive pruning (keep forever).
+	ArchiveRetention time.Duration
+
+	// EventRetention bounds fetch_events health history in Store (the store
+	// always keeps each source's newest poll/store/failure regardless).
+	// Non-positive disables event pruning.
+	EventRetention time.Duration
+
+	// PruneCacheFn, when set, runs each cycle to clean stale write-temp litter
+	// and trim the disposable render cache to its byte budget.
+	PruneCacheFn func(ctx context.Context, now time.Time) (int, error)
+
+	Interval time.Duration
+	Logger   *slog.Logger
 
 	// Now is the clock; nil means time.Now. Injected for tests.
 	Now func() time.Time
@@ -113,84 +118,29 @@ func (r *Reconciler) ReconcileOnce(ctx context.Context) {
 		r.ReconcileSource(ctx, src, now)
 	}
 
-	if removed, err := r.Archive.Prune(r.Retention, now); err != nil {
-		r.logger().Warn("archive prune failed", "err", err)
-	} else if removed > 0 {
-		r.logger().Info("pruned old editions", "count", removed)
+	if r.ArchiveRetention > 0 {
+		if removed, err := r.Archive.Prune(r.ArchiveRetention, now); err != nil {
+			r.logger().Warn("archive prune failed", "err", err)
+		} else if removed > 0 {
+			r.logger().Info("pruned old editions", "count", removed)
+		}
 	}
 
-	if r.CacheDir != "" {
-		if removed, err := pruneCache(r.CacheDir, r.Retention, now); err != nil {
+	if r.PruneCacheFn != nil {
+		if removed, err := r.PruneCacheFn(ctx, now); err != nil {
 			r.logger().Warn("render cache prune failed", "err", err)
 		} else if removed > 0 {
 			r.logger().Info("pruned cached renders", "count", removed)
 		}
 	}
 
-	// Health history follows the same retention as everything else, when the
-	// store keeps history at all.
-	if p, ok := r.Store.(fetchEventPruner); ok {
-		if _, err := p.PruneFetchEvents(r.Retention, now); err != nil {
-			r.logger().Warn("fetch event prune failed", "err", err)
-		}
-	}
-}
-
-// pruneCache removes cached render PNGs older than retention, plus atomic-write
-// temp litter (.…tmp) older than a day (a crash between CreateTemp and Rename
-// orphans them). Cache filenames start with the edition date (YYYYMMDD…);
-// anything else that doesn't parse is left alone. Errors on individual files
-// are skipped — the cache is disposable.
-func pruneCache(root string, retention time.Duration, now time.Time) (int, error) {
-	c := now.Add(-retention).UTC()
-	cutoff := time.Date(c.Year(), c.Month(), c.Day(), 0, 0, 0, 0, time.UTC)
-	tmpCutoff := now.Add(-24 * time.Hour)
-
-	dirs, err := os.ReadDir(root)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return 0, nil
-		}
-		return 0, err
-	}
-	removed := 0
-	for _, d := range dirs {
-		if !d.IsDir() {
-			continue
-		}
-		dir := filepath.Join(root, d.Name())
-		files, err := os.ReadDir(dir)
-		if err != nil {
-			continue
-		}
-		for _, f := range files {
-			name := f.Name()
-			if f.IsDir() {
-				continue
-			}
-			if strings.HasPrefix(name, ".") && strings.HasSuffix(name, ".tmp") {
-				if fi, err := f.Info(); err == nil && fi.ModTime().Before(tmpCutoff) {
-					if os.Remove(filepath.Join(dir, name)) == nil {
-						removed++
-					}
-				}
-				continue
-			}
-			if len(name) < 8 {
-				continue
-			}
-			day, err := time.Parse("20060102", name[:8])
-			if err != nil {
-				continue
-			}
-			if day.Before(cutoff) {
-				if os.Remove(filepath.Join(dir, name)) == nil {
-					removed++
-				}
+	if r.EventRetention > 0 {
+		if p, ok := r.Store.(fetchEventPruner); ok {
+			if _, err := p.PruneFetchEvents(r.EventRetention, now); err != nil {
+				r.logger().Warn("fetch event prune failed", "err", err)
 			}
 		}
 	}
-	return removed, nil
 }
 
 // ReconcileSource polls one source and archives any new editions, recording

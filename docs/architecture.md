@@ -37,23 +37,33 @@ is the one legacy exception until it's removed.)
 
 ```
 <BROADSHEET_DATA_DIR>/
-  archive/<source-id>/<YYYYMMDD>.pdf   # durable source of truth; kept N days
-  cache/<source-id>/<YYYYMMDD>.w<W>.png # disposable master renders (keyed by
-                                        # edition date + master width); evict anytime
-  broadsheet.db                          # SQLite: source catalog/enabled set,
-                                       # provider ETags, fetch-event history,
+  archive/<source-id>/<YYYYMMDD>.pdf   # durable source of truth; kept forever by default
+  broadsheet.db                        # SQLite: source catalog/enabled set,
+                                       # provider ETags, fetch-event history (30d),
                                        # crop overrides
+
+<BROADSHEET_CACHE_DIR>/                # defaults to <BROADSHEET_DATA_DIR>/cache
+  <source-id>/<YYYYMMDD>.<mtime>.w<W>.png # disposable master renders (keyed by
+                                       # edition date + archive mtime + master
+                                       # width); LRU-capped at
+                                       # BROADSHEET_CACHE_MAX_SIZE, evict anytime
 ```
 
 Two directories, very different lifetimes:
 
-- `archive/` — the PDFs are the state. They're what has value, what gets a
-  retention policy, and what edition dates are keyed on. Written atomically
-  (temp + rename).
-- `cache/` — the PNGs aren't state. They're just renders derived from a PDF, with
-  the archive's retention applied to them (aged-out renders are pruned each
-  cycle). Evict any PNG whenever you like and you've lost a few hundred
-  milliseconds of re-render, nothing more. `rm -rf cache/` is always safe.
+- `archive/` — the PDFs are the state. They're what has value, kept forever by
+  default (opt into finite pruning via `BROADSHEET_ARCHIVE_DAYS`), and keyed by
+  edition date. Written atomically (temp + sync + rename + dir sync); if a
+  re-post arrives with different bytes for the same day, the prior file is
+  preserved alongside as `<YYYYMMDD>.<mtime>.<ext>` before replacement.
+- `cache/` — the PNGs aren't state. They're just renders derived from a PDF,
+  self-bounded to `BROADSHEET_CACHE_MAX_SIZE` (default `512Mi`, LRU eviction
+  after writes and on reconcile) and movable to a dedicated unbacked directory
+  (`BROADSHEET_CACHE_DIR`, e.g. an `emptyDir`; do not share it with unrelated
+  files) so backups and persistent volumes only hold irreplaceable PDFs and
+  `broadsheet.db`. Evict any PNG whenever you like and you've lost a few
+  hundred milliseconds of re-render, nothing more. `rm -rf cache/` is always
+  safe.
 
 `broadsheet.db` holds the records a UI can eventually mutate: the catalog's
 enabled set, provider ETags, fetch-event health history, and crop overrides.
@@ -166,7 +176,8 @@ by source id and has its own age-based retention. A paper that's disabled — or
 dropped from the catalog outright — keeps its collected front pages browsable and
 renderable until they age out on the normal retention (`knownSource` treats an id
 with editions on disk as addressable). Removing a paper never deletes data as a
-side effect; the history just follows the same 14-day expiry as everything else.
+side effect; the history follows the configured archive retention (kept forever
+by default).
 
 Each source directory also carries a tiny `.meta.json` sidecar (`{"name": …}`,
 additive JSON) that the reconciler stamps as it archives. That makes the archive
@@ -211,7 +222,9 @@ editions, versions := source.Provider.Poll(deps, seen, now)
 for each edition: archive.Put(source.ID, edition)   # atomic; keyed by edition date
 persist versions -> state.versions[source.ID]   # minus tokens of editions that failed to store
 record health: success if we stored anything; failure on poll or store errors
-prune archive/<id>/* older than BROADSHEET_ARCHIVE_DAYS
+prune archive/<id>/* older than BROADSHEET_ARCHIVE_DAYS (skipped when infinite/unset)
+trim <cache-dir>/<id>/*.png to BROADSHEET_CACHE_MAX_SIZE (+ stale .tmp litter)
+prune fetch_events older than 30d (always preserving each source's newest poll/store/failure)
 ```
 
 Right now sources are polled sequentially on a fixed interval, and a source that
@@ -257,8 +270,9 @@ It's lazy: a PNG is produced the first time someone asks for that (source,
 date, master width) and cached after. Freshness is checked against the archived
 artifact's mtime, so a re-posted (corrected) edition re-renders instead of
 serving the stale PNG, and concurrent cold-cache requests for the same PNG are
-collapsed into a single render (singleflight). The cache is pruned on the same
-retention as the archive. Pre-rendering in the reconciler is a possible
+collapsed into a single render (singleflight). The cache is bounded by
+`BROADSHEET_CACHE_MAX_SIZE` (default `512Mi`, LRU eviction) so renders stay
+capped even when the PDF archive is retained forever. Pre-rendering in the reconciler is a possible
 optimization later — it'd make every request instant at the cost of rendering
 papers nobody looks at — but it wouldn't change the model (the PDF archive is
 still the source of truth), so it can be added whenever without disruption.
@@ -400,10 +414,12 @@ a TRMNL, a Home Assistant card, and a browser tab.
 | Var | Default | Description |
 |---|---|---|
 | `BROADSHEET_PORT` | `8080` | HTTP listen port |
-| `BROADSHEET_DATA_DIR` | `./data` | Root for `archive/`, `cache/`, `broadsheet.db` |
+| `BROADSHEET_DATA_DIR` | `./data` | Root for `archive/`, `broadsheet.db`, and default `cache/` |
+| `BROADSHEET_CACHE_DIR` | `<BROADSHEET_DATA_DIR>/cache` | Dedicated disposable PNG render cache root (must not overlap `archive/` or hold unrelated files) |
+| `BROADSHEET_CACHE_MAX_SIZE` | `512Mi` | Soft byte budget for cached master PNGs (LRU eviction, min `16Mi`) |
 | `BROADSHEET_WIDTH` | `1600` | Master render width (quality ceiling) |
 | `BROADSHEET_POLL_INTERVAL` | `30m` | Reconciler cadence |
-| `BROADSHEET_ARCHIVE_DAYS` | `14` | PDF archive retention |
+| `BROADSHEET_ARCHIVE_DAYS` | `infinite` | PDF archive retention (unset or `infinite` keeps PDFs forever; positive integer opts into finite pruning) |
 | `BROADSHEET_CROP` | `auto` | Crop stage: `auto` trims each page to its content bounds (safe); `off` serves the full master |
 | `BROADSHEET_ADMIN_TOKEN` | *(unset)* | Bearer token gating mutating `/api/v1` calls |
 | `BROADSHEET_LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |

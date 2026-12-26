@@ -6,12 +6,16 @@
 package archive
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/kelchm/broadsheet/internal/source"
@@ -39,6 +43,8 @@ type sourceMeta struct {
 //	<Root>/<sourceID>/<YYYYMMDD>.<ext>
 type Store struct {
 	Root string
+
+	mu sync.Mutex // serializes Put read-preserve-replace and Prune
 }
 
 // Entry is one archived edition on disk.
@@ -57,7 +63,7 @@ func ext(m source.MediaType) string {
 }
 
 func mediaFromExt(e string) source.MediaType {
-	switch e {
+	switch strings.ToLower(e) {
 	case ".png", ".jpg", ".jpeg":
 		return source.MediaImage
 	default:
@@ -65,38 +71,201 @@ func mediaFromExt(e string) source.MediaType {
 	}
 }
 
-// containsEdition reports whether any directory entry is a date-named edition
-// file (the sidecar label and write litter are not editions). Used by Prune to
-// decide whether a source directory still holds anything worth keeping.
-func containsEdition(entries []os.DirEntry) bool {
-	for _, f := range entries {
-		if f.IsDir() {
-			continue
-		}
-		name := f.Name()
-		if _, err := time.Parse(dateLayout, strings.TrimSuffix(name, filepath.Ext(name))); err == nil {
-			return true
-		}
+// isArchiveExt reports whether e is a recognized archived edition extension.
+// Requiring a known extension keeps listing, lookup, and finite pruning from
+// treating unrelated date-prefixed files (e.g. 20200101.txt) as editions.
+func isArchiveExt(e string) bool {
+	switch strings.ToLower(e) {
+	case ".pdf", ".png", ".jpg", ".jpeg":
+		return true
+	default:
+		return false
 	}
-	return false
 }
 
-// Put writes an edition to the archive atomically and returns its entry. An
-// edition on a day we already hold is overwritten (a re-posted/corrected
-// edition wins).
+// Put writes an edition to the archive atomically and returns its entry. When
+// an edition already exists on that day with different bytes (e.g. a corrected
+// re-post or shifted Last-Modified), the previous file is preserved alongside
+// as <YYYYMMDD>.<mtime>.<ext> before the canonical path is replaced so no
+// archived PDF bytes are silently lost. Identical re-writes re-verify directory
+// durability without creating a duplicate revision.
 func (s *Store) Put(sourceID string, ed source.Edition) (Entry, error) {
 	if ed.Date.IsZero() {
 		return Entry{}, fmt.Errorf("archive: edition for %s has zero date", sourceID)
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	unlock, err := s.lockArchive()
+	if err != nil {
+		return Entry{}, err
+	}
+	defer unlock()
+
 	dir := filepath.Join(s.Root, sourceID)
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return Entry{}, fmt.Errorf("archive: mkdir %s: %w", dir, err)
 	}
-	dst := filepath.Join(dir, ed.Date.UTC().Format(dateLayout)+ext(ed.Media))
-	if err := writeAtomic(dst, ed.Data); err != nil {
+	dayStr := ed.Date.UTC().Format(dateLayout)
+	extStr := ext(ed.Media)
+	dst := filepath.Join(dir, dayStr+extStr)
+
+	var prevMtime time.Time
+	if existing, err := os.ReadFile(dst); err == nil && len(existing) > 0 { //nolint:gosec // G304: archive path rooted at s.Root with internal source id and formatted date
+		if bytes.Equal(existing, ed.Data) {
+			// Re-verify directory durability so a retry after a prior failed
+			// directory sync cannot acknowledge un-synced metadata.
+			if err := syncDir(dir); err != nil {
+				return Entry{}, fmt.Errorf("archive: sync dir %s: %w", dir, err)
+			}
+			if err := syncDir(s.Root); err != nil {
+				return Entry{}, fmt.Errorf("archive: sync root %s: %w", s.Root, err)
+			}
+			return Entry{SourceID: sourceID, Date: dayUTC(ed.Date), Media: ed.Media, Path: dst}, nil
+		}
+		fi, statErr := os.Stat(dst)
+		if statErr != nil {
+			return Entry{}, fmt.Errorf("archive: stat existing %s: %w", dst, statErr)
+		}
+		prevMtime = fi.ModTime()
+		if err := preserveSuperseded(dst, fi, dir, dayStr, extStr, existing); err != nil {
+			return Entry{}, fmt.Errorf("archive: preserve superseded %s: %w", dst, err)
+		}
+	} else if err != nil && !os.IsNotExist(err) {
+		return Entry{}, fmt.Errorf("archive: read existing %s: %w", dst, err)
+	}
+
+	if err := writeAtomic(dst, ed.Data, prevMtime); err != nil {
 		return Entry{}, err
 	}
+	if err := syncDir(s.Root); err != nil {
+		return Entry{}, fmt.Errorf("archive: sync root %s: %w", s.Root, err)
+	}
 	return Entry{SourceID: sourceID, Date: dayUTC(ed.Date), Media: ed.Media, Path: dst}, nil
+}
+
+// ensureMtimeAfter guarantees path's mtime is strictly newer than prev so
+// downstream mtime-based caches and ETags always invalidate on differing
+// replacements, even on coarse-granularity filesystems.
+func ensureMtimeAfter(path string, prev time.Time) error {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if fi.ModTime().After(prev) {
+		return nil
+	}
+	for _, bump := range []time.Duration{time.Millisecond, time.Second, 2 * time.Second} {
+		next := prev.Add(bump)
+		if err := os.Chtimes(path, next, next); err != nil {
+			return err
+		}
+		fi, err = os.Stat(path)
+		if err != nil {
+			return err
+		}
+		if fi.ModTime().After(prev) {
+			return nil
+		}
+	}
+	return fmt.Errorf("mtime %v did not advance past %v", fi.ModTime(), prev)
+}
+
+// preserveSuperseded saves the existing file at dst under a unique
+// <YYYYMMDD>.<mtime>[-<seq>].<ext> name before dst is atomically replaced.
+// Listings and lookups ignore non-8-digit stems, so the canonical edition stays
+// unambiguous while prior bytes remain recoverable on disk. If a matching
+// revision with the same inode or identical bytes already exists (e.g. a retry
+// after a failed replace), it re-syncs the directory without creating a
+// duplicate copy.
+func preserveSuperseded(dst string, dstInfo os.FileInfo, dir, dayStr, extStr string, existing []byte) error {
+	ts := dstInfo.ModTime().UTC().UnixNano()
+	for seq := 0; ; seq++ {
+		name := fmt.Sprintf("%s.%d%s", dayStr, ts, extStr)
+		if seq > 0 {
+			name = fmt.Sprintf("%s.%d-%d%s", dayStr, ts, seq, extStr)
+		}
+		backup := filepath.Join(dir, name)
+		err := os.Link(dst, backup)
+		if err == nil {
+			return syncDir(dir)
+		}
+		if os.IsExist(err) {
+			if alreadyPreserved(backup, dstInfo, existing) {
+				return syncDir(dir)
+			}
+			continue
+		}
+		// Fallback for filesystems without hardlink support.
+		if _, statErr := os.Stat(backup); statErr == nil {
+			if alreadyPreserved(backup, dstInfo, existing) {
+				return syncDir(dir)
+			}
+			continue
+		}
+		return writeAtomic(backup, existing, time.Time{})
+	}
+}
+
+func alreadyPreserved(backup string, dstInfo os.FileInfo, existing []byte) bool {
+	if bi, err := os.Stat(backup); err == nil && os.SameFile(dstInfo, bi) {
+		return true
+	}
+	b, err := os.ReadFile(backup) //nolint:gosec // G304: internal archive backup path under s.Root
+	return err == nil && bytes.Equal(b, existing)
+}
+
+// parseSupersededDate parses filenames produced by preserveSuperseded
+// (<YYYYMMDD>.<digits>[-<digits>].<ext>) so finite retention can age them out
+// without touching arbitrary unrecognized files.
+func parseSupersededDate(name string) (time.Time, bool) {
+	e := filepath.Ext(name)
+	if !isArchiveExt(e) {
+		return time.Time{}, false
+	}
+	stem := strings.TrimSuffix(name, e)
+	dayStr, suffix, ok := strings.Cut(stem, ".")
+	if !ok || len(dayStr) != len(dateLayout) || len(suffix) == 0 {
+		return time.Time{}, false
+	}
+	// UnixNano timestamps may be negative for pre-1970 mtimes (e.g. "-1000-1").
+	rest := strings.TrimPrefix(suffix, "-")
+	partA, partB, hasDash := strings.Cut(rest, "-")
+	if !allDigits(partA) || (hasDash && !allDigits(partB)) {
+		return time.Time{}, false
+	}
+	day, err := time.Parse(dateLayout, dayStr)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return day.UTC(), true
+}
+
+func allDigits(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// onlyOwnedMetaOrTemp reports whether every entry in a source directory is
+// broadsheet-owned metadata (.meta.json) or temp write litter (.tmp-*).
+func onlyOwnedMetaOrTemp(entries []os.DirEntry) bool {
+	for _, f := range entries {
+		if f.IsDir() {
+			return false
+		}
+		name := f.Name()
+		if name != metaFile && !strings.HasPrefix(name, ".tmp-") {
+			return false
+		}
+	}
+	return true
 }
 
 // SetName records a source's display name in its archive metadata, so the
@@ -120,7 +289,7 @@ func (s *Store) SetName(sourceID, name string) error {
 	if err != nil {
 		return fmt.Errorf("archive: marshal meta for %s: %w", sourceID, err)
 	}
-	return writeAtomic(filepath.Join(dir, metaFile), b)
+	return writeAtomic(filepath.Join(dir, metaFile), b, time.Time{})
 }
 
 // Name returns the display name recorded for a source, or "" if none was ever
@@ -195,13 +364,43 @@ func (s *Store) Get(sourceID string, date time.Time) (Entry, bool) {
 	return Entry{}, false
 }
 
-// Newest returns the newest stored edition for a source.
+// Newest returns the newest stored edition for a source. os.ReadDir returns
+// entries sorted by filename; because fixed-width YYYYMMDD stems sort in the
+// same order as calendar dates, scanning in reverse typically finds the newest
+// non-empty edition with O(1) stat calls instead of stat-ing the full history.
 func (s *Store) Newest(sourceID string) (Entry, bool) {
-	entries := s.list(sourceID)
-	if len(entries) == 0 {
+	dir := filepath.Join(s.Root, sourceID)
+	files, err := os.ReadDir(dir)
+	if err != nil {
 		return Entry{}, false
 	}
-	return entries[len(entries)-1], true // list is ascending by date
+	for i := len(files) - 1; i >= 0; i-- {
+		f := files[i]
+		if f.IsDir() {
+			continue
+		}
+		e := filepath.Ext(f.Name())
+		if !isArchiveExt(e) {
+			continue
+		}
+		stem := strings.TrimSuffix(f.Name(), e)
+		if len(stem) != len(dateLayout) {
+			continue
+		}
+		day, err := time.Parse(dateLayout, stem)
+		if err != nil {
+			continue
+		}
+		fi, err := f.Info()
+		if err != nil || fi.Size() == 0 {
+			continue
+		}
+		return Entry{
+			SourceID: sourceID, Date: day.UTC(), Media: mediaFromExt(e),
+			Path: filepath.Join(dir, f.Name()),
+		}, true
+	}
+	return Entry{}, false
 }
 
 // NewestAny returns the newest edition across all sources (the stale fallback).
@@ -225,9 +424,28 @@ func (s *Store) NewestAny() (Entry, bool) {
 	return best, found
 }
 
-// Prune removes editions older than retention (relative to now). Returns the
-// number of files removed.
+// Prune removes editions older than retention (relative to now). A non-positive
+// retention disables pruning and returns (0, nil). Returns the number of files
+// removed.
 func (s *Store) Prune(retention time.Duration, now time.Time) (int, error) {
+	if retention <= 0 {
+		return 0, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, err := os.Stat(s.Root); err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("archive: stat root: %w", err)
+	}
+	unlock, err := s.lockArchive()
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
+
 	cutoff := dayUTC(now.Add(-retention))
 	dirs, err := os.ReadDir(s.Root)
 	if err != nil {
@@ -241,6 +459,7 @@ func (s *Store) Prune(retention time.Duration, now time.Time) (int, error) {
 		if !d.IsDir() {
 			continue
 		}
+		dir := filepath.Join(s.Root, d.Name())
 		for _, e := range s.list(d.Name()) {
 			if e.Date.Before(cutoff) {
 				if err := os.Remove(e.Path); err == nil {
@@ -248,15 +467,29 @@ func (s *Store) Prune(retention time.Duration, now time.Time) (int, error) {
 				}
 			}
 		}
-		// Reclaim a source directory once no editions remain — e.g. a paper the
-		// catalog dropped, whose editions have all aged out. Read the directory
-		// explicitly and skip on error: list() returns nil on ANY ReadDir failure,
-		// so keying off it alone could mistake a transient read error for "empty"
-		// and RemoveAll a still-populated directory. RemoveAll also clears the label
-		// and any write litter; an active source that Puts again re-creates the dir.
-		dir := filepath.Join(s.Root, d.Name())
-		if entries, err := os.ReadDir(dir); err == nil && !containsEdition(entries) {
-			_ = os.RemoveAll(dir)
+		// Age out superseded revisions created by preserveSuperseded when finite
+		// retention is enabled, leaving any unrecognized files untouched.
+		if entries, err := os.ReadDir(dir); err == nil {
+			for _, f := range entries {
+				if f.IsDir() {
+					continue
+				}
+				if day, ok := parseSupersededDate(f.Name()); ok && day.Before(cutoff) {
+					if err := os.Remove(filepath.Join(dir, f.Name())); err == nil {
+						removed++
+					}
+				}
+			}
+		}
+		// Reclaim a source directory only once no editions, revisions, or
+		// unrecognized files/subdirectories remain. Delete only broadsheet's own
+		// sidecar/temp files and call plain os.Remove (never os.RemoveAll) so an
+		// unrelated directory can never be wiped recursively.
+		if entries, err := os.ReadDir(dir); err == nil && onlyOwnedMetaOrTemp(entries) {
+			for _, f := range entries {
+				_ = os.Remove(filepath.Join(dir, f.Name()))
+			}
+			_ = os.Remove(dir)
 		}
 	}
 	return removed, nil
@@ -275,6 +508,9 @@ func (s *Store) list(sourceID string) []Entry {
 			continue
 		}
 		e := filepath.Ext(f.Name())
+		if !isArchiveExt(e) {
+			continue
+		}
 		day, err := time.Parse(dateLayout, strings.TrimSuffix(f.Name(), e))
 		if err != nil {
 			continue
@@ -297,7 +533,7 @@ func dayUTC(t time.Time) time.Time {
 	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
 }
 
-func writeAtomic(dst string, data []byte) error {
+func writeAtomic(dst string, data []byte, minMtime time.Time) error {
 	tmp, err := os.CreateTemp(filepath.Dir(dst), ".tmp-*")
 	if err != nil {
 		return fmt.Errorf("archive: tmp file: %w", err)
@@ -307,6 +543,12 @@ func writeAtomic(dst string, data []byte) error {
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
 		return fmt.Errorf("archive: write: %w", err)
+	}
+	if !minMtime.IsZero() {
+		if err := ensureMtimeAfter(tmpName, minMtime); err != nil {
+			_ = tmp.Close()
+			return fmt.Errorf("archive: advance mtime %s: %w", dst, err)
+		}
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
@@ -318,5 +560,23 @@ func writeAtomic(dst string, data []byte) error {
 	if err := os.Rename(tmpName, dst); err != nil {
 		return fmt.Errorf("archive: rename %s: %w", dst, err)
 	}
+	if err := syncDir(filepath.Dir(dst)); err != nil {
+		return fmt.Errorf("archive: sync dir %s: %w", filepath.Dir(dst), err)
+	}
 	return nil
+}
+
+// syncDir flushes the parent directory entry after a rename or hardlink so the
+// update survives power loss rather than relying solely on file data sync.
+func syncDir(dir string) error {
+	d, err := os.Open(dir) //nolint:gosec // G304: internal archive directory, not user input
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil && !errors.Is(syncErr, syscall.EINVAL) {
+		return syncErr
+	}
+	return closeErr
 }

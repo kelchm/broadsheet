@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -21,22 +23,106 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 
 	"github.com/kelchm/broadsheet/internal/buildinfo"
+	"github.com/kelchm/broadsheet/internal/bytesize"
 	"github.com/kelchm/broadsheet/pkg/broadsheet"
 )
 
 type envConfig struct {
 	Port         int           `env:"BROADSHEET_PORT" envDefault:"8080"`
 	DataDir      string        `env:"BROADSHEET_DATA_DIR" envDefault:"./data"`
+	CacheDir     string        `env:"BROADSHEET_CACHE_DIR"`
 	Width        int           `env:"BROADSHEET_WIDTH" envDefault:"1600"`
 	LogLevel     string        `env:"BROADSHEET_LOG_LEVEL" envDefault:"info"`
 	PollInterval time.Duration `env:"BROADSHEET_POLL_INTERVAL" envDefault:"30m"`
-	ArchiveDays  int           `env:"BROADSHEET_ARCHIVE_DAYS" envDefault:"14"`
 	// Crop trims each served page to its content bounds (safe: whitespace and
 	// printer's marks only). "auto" (default) is on; "off" serves full pages.
 	Crop string `env:"BROADSHEET_CROP" envDefault:"auto"`
 	// AdminToken, when set, gates mutating /api/v1 calls behind
 	// "Authorization: Bearer <token>". Empty = open (trusted-network default).
 	AdminToken string `env:"BROADSHEET_ADMIN_TOKEN"`
+}
+
+type serverConfig struct {
+	Port          int
+	DataDir       string
+	CacheDir      string
+	CacheMaxBytes int64
+	Width         int
+	LogLevel      string
+	PollInterval  time.Duration
+	ArchiveDays   int
+	DisableCrop   bool
+	AdminToken    string
+}
+
+// parseServerConfig loads server configuration from environ (os.Environ()),
+// applying the deprecated PAPERBOY_* fallback without letting explicitly empty
+// BROADSHEET_ARCHIVE_DAYS or BROADSHEET_CACHE_MAX_SIZE silently fall back to
+// defaults.
+func parseServerConfig(environ []string) (serverConfig, []string, error) {
+	envMap := make(map[string]string, len(environ))
+	for _, kv := range environ {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		envMap[k] = v
+	}
+
+	// Pre-rename deployments set PAPERBOY_* — map any without a BROADSHEET_*
+	// counterpart so an upgrade doesn't reset config, and warn below so the
+	// operator migrates. The fallback goes away at 1.0.
+	var legacyEnv []string
+	for k, v := range envMap {
+		if !strings.HasPrefix(k, "PAPERBOY_") {
+			continue
+		}
+		nk := "BROADSHEET_" + strings.TrimPrefix(k, "PAPERBOY_")
+		if _, set := envMap[nk]; !set {
+			envMap[nk] = v
+			legacyEnv = append(legacyEnv, k)
+		}
+	}
+	sort.Strings(legacyEnv)
+
+	var ec envConfig
+	if err := env.ParseWithOptions(&ec, env.Options{Environment: envMap}); err != nil {
+		return serverConfig{}, legacyEnv, err
+	}
+
+	// Parse archive retention and cache size directly from envMap instead of
+	// envDefault so explicitly empty values (e.g. BROADSHEET_ARCHIVE_DAYS="")
+	// fail fast rather than silently defaulting. Unset BROADSHEET_ARCHIVE_DAYS
+	// keeps archived PDFs forever.
+	archiveDays := broadsheet.ArchiveForever
+	if raw, set := envMap["BROADSHEET_ARCHIVE_DAYS"]; set {
+		var err error
+		archiveDays, err = parseArchiveDays(raw)
+		if err != nil {
+			return serverConfig{}, legacyEnv, err
+		}
+	}
+	cacheMaxBytes := broadsheet.DefaultCacheMaxBytes
+	if raw, set := envMap["BROADSHEET_CACHE_MAX_SIZE"]; set {
+		var err error
+		cacheMaxBytes, err = bytesize.Parse("BROADSHEET_CACHE_MAX_SIZE", raw, bytesize.MinCacheBytes)
+		if err != nil {
+			return serverConfig{}, legacyEnv, err
+		}
+	}
+
+	return serverConfig{
+		Port:          ec.Port,
+		DataDir:       ec.DataDir,
+		CacheDir:      strings.TrimSpace(ec.CacheDir),
+		CacheMaxBytes: cacheMaxBytes,
+		Width:         ec.Width,
+		LogLevel:      ec.LogLevel,
+		PollInterval:  ec.PollInterval,
+		ArchiveDays:   archiveDays,
+		DisableCrop:   strings.EqualFold(ec.Crop, "off"),
+		AdminToken:    ec.AdminToken,
+	}, legacyEnv, nil
 }
 
 func main() {
@@ -48,30 +134,14 @@ func main() {
 		}
 	}
 
-	// Pre-rename deployments set PAPERBOY_* — map any without a BROADSHEET_*
-	// counterpart so an upgrade doesn't reset config, and warn below so the
-	// operator migrates. The fallback goes away at 1.0.
-	var legacyEnv []string
-	for _, kv := range os.Environ() {
-		if !strings.HasPrefix(kv, "PAPERBOY_") {
-			continue
-		}
-		k, v, _ := strings.Cut(kv, "=")
-		nk := "BROADSHEET_" + strings.TrimPrefix(k, "PAPERBOY_")
-		if _, set := os.LookupEnv(nk); !set {
-			_ = os.Setenv(nk, v)
-			legacyEnv = append(legacyEnv, k)
-		}
-	}
-
-	var ec envConfig
-	if err := env.Parse(&ec); err != nil {
+	sc, legacyEnv, err := parseServerConfig(os.Environ())
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "config:", err)
 		os.Exit(2)
 	}
 
 	var lvl slog.Level
-	if err := lvl.UnmarshalText([]byte(ec.LogLevel)); err != nil {
+	if err := lvl.UnmarshalText([]byte(sc.LogLevel)); err != nil {
 		lvl = slog.LevelInfo
 	}
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: lvl}))
@@ -81,12 +151,14 @@ func main() {
 	}
 
 	p, err := broadsheet.New(broadsheet.Config{
-		DataDir:      ec.DataDir,
-		Width:        ec.Width,
-		PollInterval: ec.PollInterval,
-		ArchiveDays:  ec.ArchiveDays,
-		DisableCrop:  strings.EqualFold(ec.Crop, "off"),
-		Logger:       logger,
+		DataDir:       sc.DataDir,
+		CacheDir:      sc.CacheDir,
+		CacheMaxBytes: sc.CacheMaxBytes,
+		Width:         sc.Width,
+		PollInterval:  sc.PollInterval,
+		ArchiveDays:   sc.ArchiveDays,
+		DisableCrop:   sc.DisableCrop,
+		Logger:        logger,
 	})
 	if err != nil {
 		logger.Error("init broadsheet", "err", err)
@@ -98,15 +170,28 @@ func main() {
 	defer stop()
 	p.StartReconciler(ctx)
 
-	addr := fmt.Sprintf(":%d", ec.Port)
+	addr := fmt.Sprintf(":%d", sc.Port)
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           newRouter(p, logger, ec.AdminToken),
+		Handler:           newRouter(p, logger, sc.AdminToken),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
+	effectiveCacheDir := sc.CacheDir
+	if effectiveCacheDir == "" {
+		effectiveCacheDir = filepath.Join(sc.DataDir, "cache")
+	}
+	effectiveCacheDir = filepath.Clean(effectiveCacheDir)
 	go func() {
-		logger.Info("broadsheet-server listening", "addr", addr, "version", buildinfo.Version, "commit", buildinfo.Commit, "data_dir", ec.DataDir)
+		logger.Info("broadsheet-server listening",
+			"addr", addr,
+			"version", buildinfo.Version,
+			"commit", buildinfo.Commit,
+			"data_dir", sc.DataDir,
+			"cache_dir", effectiveCacheDir,
+			"archive_days", formatRetentionDays(sc.ArchiveDays),
+			"cache_max_size", bytesize.Format(sc.CacheMaxBytes),
+		)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("server stopped", "err", err)
 			os.Exit(1)
@@ -124,6 +209,43 @@ func main() {
 	if err := p.Close(); err != nil {
 		logger.Error("close engine", "err", err)
 	}
+}
+
+// parseArchiveDays parses BROADSHEET_ARCHIVE_DAYS into a broadsheet.Config
+// ArchiveDays value. "infinite" (case-insensitive) disables pruning and also
+// fails closed on older integer-only binaries. Positive integers in
+// [1, MaxRetentionDays] opt into finite pruning. Ambiguous or dangerous values
+// ("0", "none", negatives, empty, overflow) fail fast.
+func parseArchiveDays(raw string) (int, error) {
+	s := strings.TrimSpace(raw)
+	if strings.EqualFold(s, "infinite") {
+		return broadsheet.ArchiveForever, nil
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(s, "-") {
+			return 0, fmt.Errorf("BROADSHEET_ARCHIVE_DAYS=%q: exceeds maximum of %d days (use \"infinite\" or leave unset to keep forever)",
+				raw, broadsheet.MaxRetentionDays)
+		}
+		return 0, fmt.Errorf("BROADSHEET_ARCHIVE_DAYS=%q: want a positive integer (1..%d) or \"infinite\" (leave unset to keep forever)",
+			raw, broadsheet.MaxRetentionDays)
+	}
+	if n <= 0 {
+		return 0, fmt.Errorf("BROADSHEET_ARCHIVE_DAYS=%q: want a positive integer (1..%d) or \"infinite\" (leave unset to keep forever)",
+			raw, broadsheet.MaxRetentionDays)
+	}
+	if n > broadsheet.MaxRetentionDays {
+		return 0, fmt.Errorf("BROADSHEET_ARCHIVE_DAYS=%q: exceeds maximum of %d days (use \"infinite\" or leave unset to keep forever)",
+			raw, broadsheet.MaxRetentionDays)
+	}
+	return n, nil
+}
+
+func formatRetentionDays(days int) string {
+	if days == broadsheet.ArchiveForever {
+		return "infinite"
+	}
+	return strconv.Itoa(days)
 }
 
 // newRouter assembles the real route table. Kept separate from main() so

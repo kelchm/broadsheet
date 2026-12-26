@@ -12,12 +12,14 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/kelchm/broadsheet/internal/buildinfo"
+	"github.com/kelchm/broadsheet/internal/bytesize"
 	"github.com/kelchm/broadsheet/pkg/broadsheet"
 )
 
 type cliEnv struct {
-	DataDir string `env:"BROADSHEET_DATA_DIR" envDefault:"./data"`
-	Width   int    `env:"BROADSHEET_WIDTH" envDefault:"1600"`
+	DataDir  string `env:"BROADSHEET_DATA_DIR" envDefault:"./data"`
+	CacheDir string `env:"BROADSHEET_CACHE_DIR"`
+	Width    int    `env:"BROADSHEET_WIDTH" envDefault:"1600"`
 }
 
 func main() {
@@ -48,11 +50,22 @@ func mustEngine() *broadsheet.Engine {
 		fmt.Fprintln(os.Stderr, "config:", err)
 		os.Exit(2)
 	}
+	cacheMaxBytes := broadsheet.DefaultCacheMaxBytes
+	if raw, set := os.LookupEnv("BROADSHEET_CACHE_MAX_SIZE"); set {
+		var err error
+		cacheMaxBytes, err = bytesize.Parse("BROADSHEET_CACHE_MAX_SIZE", raw, bytesize.MinCacheBytes)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "config:", err)
+			os.Exit(2)
+		}
+	}
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	p, err := broadsheet.New(broadsheet.Config{
-		DataDir: ce.DataDir,
-		Width:   ce.Width,
-		Logger:  logger,
+		DataDir:       ce.DataDir,
+		CacheDir:      ce.CacheDir,
+		CacheMaxBytes: cacheMaxBytes,
+		Width:         ce.Width,
+		Logger:        logger,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "init broadsheet:", err)

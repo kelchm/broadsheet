@@ -370,8 +370,12 @@ func (s *Store) RecordFailure(sourceID, msg string, when time.Time) error {
 // PruneFetchEvents removes events older than retention, always keeping each
 // source's newest success and newest failure: "last good fetch was June 1" is
 // most useful precisely when a source has been failing longer than the
-// retention window.
+// retention window. A non-positive retention disables pruning and returns
+// (0, nil).
 func (s *Store) PruneFetchEvents(retention time.Duration, now time.Time) (int, error) {
+	if retention <= 0 {
+		return 0, nil
+	}
 	cutoff := now.Add(-retention).UTC().Format(timeLayout)
 	res, err := s.db.Exec(`
 		DELETE FROM fetch_events WHERE at < ? AND id NOT IN (

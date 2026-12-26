@@ -26,12 +26,14 @@ import (
 	"hash/fnv"
 	"image"
 	"image/png"
+	"io"
 	"log/slog"
 	"math"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -76,10 +78,26 @@ var ErrUnknownSource = errors.New("broadsheet: unknown source")
 var ErrEditionNotFound = errors.New("broadsheet: edition not found")
 
 const (
-	defaultWidth       = 1600
-	defaultPoll        = 30 * time.Minute
-	defaultArchiveDays = 14
-	defaultMarginPct   = 3.0
+	// ArchiveForever disables archive pruning so archived source PDFs are kept
+	// forever. It matches Go's zero value so minimal Config{DataDir: ...}
+	// callers never delete archived editions unless a positive ArchiveDays is
+	// explicitly configured.
+	ArchiveForever = 0
+
+	// MaxRetentionDays is the largest finite retention in days representable as
+	// a time.Duration without overflowing int64 (~292 years).
+	MaxRetentionDays = int(math.MaxInt64 / (24 * time.Hour))
+
+	// DefaultCacheMaxBytes is the default soft byte budget for the on-disk
+	// master render cache (512 MiB).
+	DefaultCacheMaxBytes int64 = 512 << 20
+)
+
+const (
+	defaultWidth     = 1600
+	defaultPoll      = 30 * time.Minute
+	defaultEventDays = 30
+	defaultMarginPct = 3.0
 
 	// renderTimeout bounds a cache-fill render. Renders run detached from the
 	// requesting context (see serve), so this is their only deadline.
@@ -133,8 +151,15 @@ const (
 
 // Config holds runtime configuration for a Engine instance.
 type Config struct {
-	// DataDir is where the archive, render cache, and broadsheet.db live. Required.
+	// DataDir is where the durable archive and broadsheet.db live (and the
+	// default parent of CacheDir when CacheDir is empty). Required.
 	DataDir string
+
+	// CacheDir optionally overrides where disposable rendered PNGs are stored.
+	// Defaults to filepath.Join(DataDir, "cache"). Setting a separate directory
+	// lets deployments keep renders off backed-up storage (e.g. an emptyDir or
+	// unbacked volume). Must not overlap the archive directory.
+	CacheDir string
 
 	// Width is the master render width in pixels (quality ceiling). Default 1600.
 	Width int
@@ -142,8 +167,16 @@ type Config struct {
 	// PollInterval is the reconciler cadence. Default 30m.
 	PollInterval time.Duration
 
-	// ArchiveDays is how many days of editions to retain. Default 14.
+	// ArchiveDays is how many days of archived editions to retain.
+	// 0 (ArchiveForever, the default) disables archive pruning so source PDFs
+	// are kept forever. A positive value (1..MaxRetentionDays) opts into
+	// finite retention.
 	ArchiveDays int
+
+	// CacheMaxBytes is the soft byte budget for disposable master PNGs in
+	// CacheDir. 0 uses DefaultCacheMaxBytes (512 MiB). Eviction runs
+	// least-recently-used after cache writes and on reconcile cycles.
+	CacheMaxBytes int64
 
 	// Sources optionally bypasses the store entirely. When nil (the default),
 	// the store is seeded from the embedded catalog and the user's enabled set
@@ -230,8 +263,12 @@ type Engine struct {
 	store      *store.Store
 	reconciler *reconcile.Reconciler
 	cacheDir   string
+	diskCache  *renderCache
 	cursors    Cursors
 	now        func() time.Time
+	// onMasterOpen is an optional test hook called right after openCachedMaster
+	// returns an open file handle, before serve() waits on composeSem.
+	onMasterOpen func()
 
 	// The active source set. Mutable at runtime (enable/disable via the API
 	// reloads it from the store), so all readers take the lock and treat the
@@ -276,8 +313,15 @@ func New(cfg Config) (*Engine, error) {
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = defaultPoll
 	}
-	if cfg.ArchiveDays <= 0 {
-		cfg.ArchiveDays = defaultArchiveDays
+	archiveRetention, err := resolveArchiveRetention(cfg.ArchiveDays)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.CacheMaxBytes < 0 {
+		return nil, fmt.Errorf("broadsheet: CacheMaxBytes must be >= 0, got %d", cfg.CacheMaxBytes)
+	}
+	if cfg.CacheMaxBytes == 0 {
+		cfg.CacheMaxBytes = DefaultCacheMaxBytes
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
@@ -288,12 +332,30 @@ func New(cfg Config) (*Engine, error) {
 	}
 
 	archiveDir := filepath.Join(cfg.DataDir, "archive")
-	cacheDir := filepath.Join(cfg.DataDir, "cache")
-	for _, d := range []string{archiveDir, cacheDir} {
-		if err := os.MkdirAll(d, 0o750); err != nil {
-			return nil, fmt.Errorf("broadsheet: create %s: %w", d, err)
-		}
+	cacheDir := strings.TrimSpace(cfg.CacheDir)
+	if cacheDir == "" {
+		cacheDir = filepath.Join(cfg.DataDir, "cache")
 	}
+	cacheDir = filepath.Clean(cacheDir)
+	if err := checkDisjointDirs(archiveDir, cacheDir); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(archiveDir, 0o750); err != nil {
+		return nil, fmt.Errorf("broadsheet: create %s: %w", archiveDir, err)
+	}
+	// Re-check once archiveDir exists so a previously-dangling symlink or a
+	// case-insensitive alias pointing at archiveDir is caught before creating
+	// or using cacheDir.
+	if err := checkDisjointDirs(archiveDir, cacheDir); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(cacheDir, 0o750); err != nil {
+		return nil, fmt.Errorf("broadsheet: create %s: %w", cacheDir, err)
+	}
+	if err := checkDisjointDirs(archiveDir, cacheDir); err != nil {
+		return nil, err
+	}
+	cfg.CacheDir = cacheDir
 
 	// A pre-rename deployment's database moves over automatically — once,
 	// before the store opens it (WAL sidecars included).
@@ -347,25 +409,127 @@ func New(cfg Config) (*Engine, error) {
 		renderer:    render.New(),
 		store:       st,
 		cacheDir:    cacheDir,
+		diskCache:   newRenderCache(cacheDir, cfg.CacheMaxBytes),
 		cursors:     cursors,
 		now:         time.Now,
 		renderSem:   make(chan struct{}, 1),
 		composeSem:  make(chan struct{}, 2),
-		variants:    newVariantCache(128, 256<<10),
+		variants:    newVariantCache(512, 256<<10),
 		cropEnabled: !cfg.DisableCrop,
 		cropper:     crop.NewContentTrim(),
 	}
 	p.reconciler = &reconcile.Reconciler{
-		SourcesFn: p.getSources, // live view: enable/disable applies next cycle
-		Archive:   arch,
-		Store:     st,
-		Deps:      source.Deps{HTTP: &http.Client{Timeout: 30 * time.Second}, Logger: cfg.Logger},
-		Retention: time.Duration(cfg.ArchiveDays) * 24 * time.Hour,
-		Interval:  cfg.PollInterval,
-		Logger:    cfg.Logger,
-		CacheDir:  cacheDir,
+		SourcesFn:        p.getSources, // live view: enable/disable applies next cycle
+		Archive:          arch,
+		Store:            st,
+		Deps:             source.Deps{HTTP: &http.Client{Timeout: 30 * time.Second}, Logger: cfg.Logger},
+		ArchiveRetention: archiveRetention,
+		EventRetention:   defaultEventDays * 24 * time.Hour,
+		PruneCacheFn:     p.pruneDiskCache,
+		Interval:         cfg.PollInterval,
+		Logger:           cfg.Logger,
 	}
 	return p, nil
+}
+
+// pruneDiskCache cleans stale temp files and trims the render cache to its
+// byte budget, serialized under renderSem so it never races an in-flight write.
+func (p *Engine) pruneDiskCache(ctx context.Context, now time.Time) (int, error) {
+	select {
+	case p.renderSem <- struct{}{}:
+		defer func() { <-p.renderSem }()
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+	return p.diskCache.evict(now)
+}
+
+// resolveArchiveRetention validates Config.ArchiveDays: 0 (ArchiveForever)
+// disables pruning, positive values up to MaxRetentionDays enable finite
+// pruning, and negative or overflowing values return an error.
+func resolveArchiveRetention(days int) (time.Duration, error) {
+	switch {
+	case days == ArchiveForever:
+		return 0, nil
+	case days < 0:
+		return 0, fmt.Errorf("broadsheet: ArchiveDays must be >= 0, got %d", days)
+	case days > MaxRetentionDays:
+		return 0, fmt.Errorf("broadsheet: ArchiveDays (%d) exceeds maximum of %d days (use ArchiveForever to disable pruning)", days, MaxRetentionDays)
+	}
+	return time.Duration(days) * 24 * time.Hour, nil
+}
+
+// checkDisjointDirs ensures CacheDir cannot overlap the durable archive tree
+// (same directory, parent, or child), so cache pruning can never touch archived
+// originals even under misconfiguration, symlinks, or case-insensitive aliases.
+func checkDisjointDirs(archiveDir, cacheDir string) error {
+	a, err := canonicalPath(archiveDir)
+	if err != nil {
+		return fmt.Errorf("broadsheet: resolve archive dir: %w", err)
+	}
+	c, err := canonicalPath(cacheDir)
+	if err != nil {
+		return fmt.Errorf("broadsheet: resolve cache dir: %w", err)
+	}
+	if isSameOrSubpath(a, c) || isSameOrSubpath(c, a) ||
+		sameOrAncestorByStat(a, c) || sameOrAncestorByStat(c, a) {
+		return fmt.Errorf("broadsheet: CacheDir %q must not overlap archive directory %q", cacheDir, archiveDir)
+	}
+	return nil
+}
+
+// sameOrAncestorByStat reports whether base exists on disk and matches target
+// or any existing ancestor of target by filesystem identity (os.SameFile).
+func sameOrAncestorByStat(base, target string) bool {
+	baseInfo, err := os.Stat(base)
+	if err != nil {
+		return false
+	}
+	cur := target
+	for {
+		if curInfo, err := os.Stat(cur); err == nil && os.SameFile(baseInfo, curInfo) {
+			return true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
+		cur = parent
+	}
+}
+
+// canonicalPath returns an absolute, symlink-resolved path, tolerating
+// not-yet-created leaf directories by resolving the deepest existing ancestor.
+func canonicalPath(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	cur := abs
+	var tail []string
+	for {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return filepath.Clean(resolved), nil
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(abs), nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func isSameOrSubpath(base, target string) bool {
+	rel, err := filepath.Rel(base, target)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // stampArchiveLabels writes each source's display name into its archive metadata
@@ -774,76 +938,59 @@ func (p *Engine) RenderFor(ctx context.Context, sourceID string, opts ...RenderO
 
 func (p *Engine) serve(ctx context.Context, entry archive.Entry, stale bool, opts RenderOptions) (*Result, error) {
 	master := WidthMaster(p.cfg)
-	// The cache key carries the master width so a BROADSHEET_WIDTH change never
-	// serves old-width masters; freshness against the archived artifact handles
-	// re-posted (corrected) editions.
-	pngPath := filepath.Join(p.cacheDir, entry.SourceID,
-		fmt.Sprintf("%s.w%d.png", entry.Date.UTC().Format("20060102"), master))
 
-	// Render lazily into the disposable cache on first view; re-render when the
-	// archive has a newer artifact. singleflight collapses concurrent cold-cache
-	// requests for the same PNG into one rasterization.
-	if !renderCacheFresh(pngPath, entry.Path) {
-		if _, err, _ := p.renderSF.Do(pngPath, func() (any, error) {
-			if renderCacheFresh(pngPath, entry.Path) {
-				return nil, nil // a concurrent caller already rendered it
-			}
-			// Render detached from the requesting context: the flight's result
-			// is shared by every concurrent waiter (and by the cache), so the
-			// winner disconnecting must not cancel the render out from under
-			// the rest. renderTimeout bounds both the queue wait and the render.
-			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), renderTimeout)
-			defer cancel()
-			// Queue for the global render slot — see renderSem.
-			select {
-			case p.renderSem <- struct{}{}:
-				defer func() { <-p.renderSem }()
-			case <-rctx.Done():
-				return nil, fmt.Errorf("render queue: %w", rctx.Err())
-			}
-			// Stat the artifact BEFORE rendering and stamp its mtime onto the
-			// finished PNG: if the reconciler overwrites the artifact while
-			// this render is in flight, the PNG (stamped with the old mtime)
-			// stays older than the new artifact and re-renders next request —
-			// otherwise the finished PNG's own mtime would mask the update.
-			srcInfo, statErr := os.Stat(entry.Path)
-			if err := p.renderer.Render(rctx, entry.Path, entry.Media, pngPath, master); err != nil {
-				return nil, err
-			}
-			if statErr == nil {
-				_ = os.Chtimes(pngPath, srcInfo.ModTime(), srcInfo.ModTime())
-			}
-			return nil, nil
-		}); err != nil {
-			return nil, fmt.Errorf("broadsheet: render: %w", err)
-		}
-	}
-
-	// Stat before read: the ETag hashes the mtime of the exact bytes served.
-	// The cached PNG is mtime-stamped to the artifact it was rendered from, so
-	// this stays coherent even if the reconciler overwrites the artifact while
-	// this request is in flight (stat-ing the artifact here instead could pin
-	// an old body under a new ETag behind 304s).
-	pngInfo, err := os.Stat(pngPath)
+	srcInfo, err := os.Stat(entry.Path)
 	if err != nil {
-		return nil, fmt.Errorf("broadsheet: stat render: %w", err)
+		return nil, fmt.Errorf("broadsheet: stat archive: %w", err)
 	}
+	srcMtime := srcInfo.ModTime().UTC()
+
+	// The cache key carries both the archived artifact's exact nanosecond mtime
+	// and the master width: corrections and BROADSHEET_WIDTH changes naturally
+	// miss without relying on the cache filesystem's timestamp precision.
+	pngPath := filepath.Join(p.cacheDir, entry.SourceID,
+		fmt.Sprintf("%s.%d.w%d.png", entry.Date.UTC().Format("20060102"), srcMtime.UnixNano(), master))
+
+	// Resolve the crop plan up front so its identity folds into the ETag. Auto
+	// detection is deterministic in the master bytes (the archive mtime in the
+	// ETag pins them), so a version token suffices; a stored override carries
+	// its own updated_at token.
+	plan := p.resolveCrop(entry.SourceID)
 
 	daysOld := int(p.now().UTC().Sub(entry.Date).Hours()) / 24
 	if daysOld < 0 {
 		daysOld = 0
 	}
 
-	// Resolve the crop plan up front so its identity folds into the ETag. Auto
-	// detection is deterministic in the master bytes (the render mtime already in
-	// the ETag pins them), so a version token suffices; a stored override carries
-	// its own updated_at token.
-	plan := p.resolveCrop(entry.SourceID)
+	// Fast path: check the variant cache against the archived artifact's exact
+	// mtime before touching CacheDir, avoiding opening (or re-rendering an
+	// evicted) master PNG on hot thumbnail hits.
+	etag := contentETag(entry, srcMtime, master, opts, plan.token)
+	if cached, ok := p.variants.get(etag); ok {
+		out := *cached
+		out.Stale = stale
+		out.DaysOld = daysOld
+		return &out, nil
+	}
 
-	// The ETag is the full content identity (edition + render mtime + build +
-	// params + crop), so it doubles as the variant-cache key: a thumbnail-heavy
-	// page hits here instead of re-decoding and re-cropping the master per image.
-	etag := contentETag(entry, pngInfo.ModTime(), master, opts, plan.token)
+	// Ensure the cached master exists and hold an open file descriptor so
+	// reading stays immune to concurrent cache eviction while waiting on
+	// composeSem.
+	f, err := p.openCachedMaster(ctx, entry, pngPath, master)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if f != nil {
+			_ = f.Close()
+		}
+	}()
+	if p.onMasterOpen != nil {
+		p.onMasterOpen()
+	}
+
+	// Re-check variants in case a concurrent caller populated it while we
+	// waited for the master render.
 	if cached, ok := p.variants.get(etag); ok {
 		out := *cached
 		out.Stale = stale
@@ -860,7 +1007,9 @@ func (p *Engine) serve(ctx context.Context, entry archive.Entry, stale bool, opt
 		return nil, fmt.Errorf("broadsheet: %w", ctx.Err())
 	}
 
-	data, err := os.ReadFile(pngPath) //nolint:gosec // G304: internal cache path from a validated source entry, not user input
+	data, err := io.ReadAll(f)
+	_ = f.Close()
+	f = nil
 	if err != nil {
 		return nil, fmt.Errorf("broadsheet: read render: %w", err)
 	}
@@ -905,6 +1054,61 @@ func (p *Engine) serve(ctx context.Context, entry archive.Entry, stale bool, opt
 	}
 	p.variants.put(etag, res)
 	return res, nil
+}
+
+// openCachedMaster renders the master PNG into the cache when missing and
+// returns an open file handle. Pinning pngPath for the duration of
+// openCachedMaster prevents concurrent evictions from removing the file before
+// every caller (including singleflight waiters) opens its own fd; holding the
+// open fd then keeps the read immune to subsequent eviction.
+func (p *Engine) openCachedMaster(ctx context.Context, entry archive.Entry, pngPath string, master int) (*os.File, error) {
+	p.diskCache.pin(pngPath)
+	defer p.diskCache.unpin(pngPath)
+
+	for attempt := range 2 {
+		if !renderCacheExists(pngPath) {
+			if _, err, _ := p.renderSF.Do(pngPath, func() (any, error) {
+				if renderCacheExists(pngPath) {
+					return nil, nil // a concurrent caller already rendered it
+				}
+				// Render detached from the requesting context: the flight's result
+				// is shared by every concurrent waiter (and by the cache), so the
+				// winner disconnecting must not cancel the render out from under
+				// the rest. renderTimeout bounds both the queue wait and the render.
+				rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), renderTimeout)
+				defer cancel()
+				// Queue for the global render slot — see renderSem.
+				select {
+				case p.renderSem <- struct{}{}:
+					defer func() { <-p.renderSem }()
+				case <-rctx.Done():
+					return nil, fmt.Errorf("render queue: %w", rctx.Err())
+				}
+				if err := p.renderer.Render(rctx, entry.Path, entry.Media, pngPath, master); err != nil {
+					return nil, err
+				}
+				now := p.now()
+				p.diskCache.touch(pngPath, now)
+				if _, evictErr := p.diskCache.evict(now); evictErr != nil {
+					p.cfg.Logger.Warn("render cache evict failed", "err", evictErr)
+				}
+				return nil, nil
+			}); err != nil {
+				return nil, fmt.Errorf("broadsheet: render: %w", err)
+			}
+		}
+
+		f, err := os.Open(pngPath) //nolint:gosec // G304: internal cache path from a validated source entry, not user input
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) && attempt == 0 {
+				continue
+			}
+			return nil, fmt.Errorf("broadsheet: open render: %w", err)
+		}
+		p.diskCache.touch(pngPath, p.now())
+		return f, nil
+	}
+	return nil, fmt.Errorf("broadsheet: open render: cached master evicted before read")
 }
 
 // cropPlan is the crop decision for one serve, resolved before decode so its
@@ -1115,20 +1319,10 @@ func WidthMaster(c Config) int {
 	return c.Width
 }
 
-// renderCacheFresh reports whether the cached PNG exists, is non-empty, and is
-// at least as new as the archived artifact it was rendered from. An archive
-// overwrite (a re-posted, corrected edition) makes the artifact newer than the
-// PNG and so invalidates it.
-func renderCacheFresh(pngPath, srcPath string) bool {
-	png, err := os.Stat(pngPath)
-	if err != nil || png.Size() == 0 {
-		return false
-	}
-	src, err := os.Stat(srcPath)
-	if err != nil {
-		// Artifact unreadable (e.g. pruned between listing and here): a
-		// re-render would fail anyway, so keep serving the cached PNG.
-		return true
-	}
-	return !png.ModTime().Before(src.ModTime())
+// renderCacheExists reports whether a non-empty cached master PNG exists at
+// pngPath. Freshness against archive overwrites is encoded directly in pngPath
+// via the archived artifact's nanosecond mtime.
+func renderCacheExists(pngPath string) bool {
+	fi, err := os.Stat(pngPath)
+	return err == nil && fi.Size() > 0
 }
