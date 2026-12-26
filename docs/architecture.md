@@ -43,9 +43,10 @@ is the one legacy exception until it's removed.)
                                        # crop overrides
 
 <BROADSHEET_CACHE_DIR>/                # defaults to <BROADSHEET_DATA_DIR>/cache
-  <source-id>/<YYYYMMDD>.w<W>.png      # disposable master renders (keyed by
-                                       # edition date + master width); LRU-capped
-                                       # at BROADSHEET_CACHE_MAX_SIZE, evict anytime
+  <source-id>/<YYYYMMDD>.<mtime>.w<W>.png # disposable master renders (keyed by
+                                       # edition date + archive mtime + master
+                                       # width); LRU-capped at
+                                       # BROADSHEET_CACHE_MAX_SIZE, evict anytime
 ```
 
 Two directories, very different lifetimes:

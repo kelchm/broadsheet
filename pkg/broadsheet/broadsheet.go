@@ -938,40 +938,45 @@ func (p *Engine) RenderFor(ctx context.Context, sourceID string, opts ...RenderO
 
 func (p *Engine) serve(ctx context.Context, entry archive.Entry, stale bool, opts RenderOptions) (*Result, error) {
 	master := WidthMaster(p.cfg)
-	// The cache key carries the master width so a BROADSHEET_WIDTH change never
-	// serves old-width masters; freshness against the archived artifact handles
-	// re-posted (corrected) editions.
+
+	srcInfo, err := os.Stat(entry.Path)
+	if err != nil {
+		return nil, fmt.Errorf("broadsheet: stat archive: %w", err)
+	}
+	srcMtime := srcInfo.ModTime().UTC()
+
+	// The cache key carries both the archived artifact's exact nanosecond mtime
+	// and the master width: corrections and BROADSHEET_WIDTH changes naturally
+	// miss without relying on the cache filesystem's timestamp precision.
 	pngPath := filepath.Join(p.cacheDir, entry.SourceID,
-		fmt.Sprintf("%s.w%d.png", entry.Date.UTC().Format("20060102"), master))
+		fmt.Sprintf("%s.%d.w%d.png", entry.Date.UTC().Format("20060102"), srcMtime.UnixNano(), master))
 
 	// Resolve the crop plan up front so its identity folds into the ETag. Auto
-	// detection is deterministic in the master bytes (the render mtime already in
-	// the ETag pins them), so a version token suffices; a stored override carries
+	// detection is deterministic in the master bytes (the archive mtime in the
+	// ETag pins them), so a version token suffices; a stored override carries
 	// its own updated_at token.
 	plan := p.resolveCrop(entry.SourceID)
 
-	// Fast path: cached masters are stamped with the archived artifact's mtime,
-	// so checking the variant cache against entry.Path's mtime avoids opening
-	// (or re-rendering an evicted) master PNG on hot thumbnail hits.
-	if srcInfo, err := os.Stat(entry.Path); err == nil {
-		prelimETag := contentETag(entry, srcInfo.ModTime(), master, opts, plan.token)
-		if cached, ok := p.variants.get(prelimETag); ok {
-			daysOld := int(p.now().UTC().Sub(entry.Date).Hours()) / 24
-			if daysOld < 0 {
-				daysOld = 0
-			}
-			out := *cached
-			out.Stale = stale
-			out.DaysOld = daysOld
-			return &out, nil
-		}
+	daysOld := int(p.now().UTC().Sub(entry.Date).Hours()) / 24
+	if daysOld < 0 {
+		daysOld = 0
+	}
+
+	// Fast path: check the variant cache against the archived artifact's exact
+	// mtime before touching CacheDir, avoiding opening (or re-rendering an
+	// evicted) master PNG on hot thumbnail hits.
+	etag := contentETag(entry, srcMtime, master, opts, plan.token)
+	if cached, ok := p.variants.get(etag); ok {
+		out := *cached
+		out.Stale = stale
+		out.DaysOld = daysOld
+		return &out, nil
 	}
 
 	// Ensure the cached master exists and hold an open file descriptor so
-	// fstat + read stay immune to a concurrent cache eviction while waiting on
-	// composeSem. A single retry covers an eviction landing between render
-	// completion and open.
-	f, pngInfo, err := p.openCachedMaster(ctx, entry, pngPath, master)
+	// reading stays immune to concurrent cache eviction while waiting on
+	// composeSem.
+	f, err := p.openCachedMaster(ctx, entry, pngPath, master)
 	if err != nil {
 		return nil, err
 	}
@@ -984,14 +989,8 @@ func (p *Engine) serve(ctx context.Context, entry archive.Entry, stale bool, opt
 		p.onMasterOpen()
 	}
 
-	daysOld := int(p.now().UTC().Sub(entry.Date).Hours()) / 24
-	if daysOld < 0 {
-		daysOld = 0
-	}
-
-	// The ETag is the full content identity (edition + render mtime + build +
-	// params + crop), so it doubles as the variant-cache key.
-	etag := contentETag(entry, pngInfo.ModTime(), master, opts, plan.token)
+	// Re-check variants in case a concurrent caller populated it while we
+	// waited for the master render.
 	if cached, ok := p.variants.get(etag); ok {
 		out := *cached
 		out.Stale = stale
@@ -1057,19 +1056,19 @@ func (p *Engine) serve(ctx context.Context, entry archive.Entry, stale bool, opt
 	return res, nil
 }
 
-// openCachedMaster renders the master PNG into the cache when missing or stale
-// and returns an open file handle plus its FileInfo. Pinning pngPath for the
-// duration of openCachedMaster prevents concurrent evictions from removing the
-// file before every caller (including singleflight waiters) opens its own fd;
-// holding the open fd then keeps stat and read immune to subsequent eviction.
-func (p *Engine) openCachedMaster(ctx context.Context, entry archive.Entry, pngPath string, master int) (*os.File, os.FileInfo, error) {
+// openCachedMaster renders the master PNG into the cache when missing and
+// returns an open file handle. Pinning pngPath for the duration of
+// openCachedMaster prevents concurrent evictions from removing the file before
+// every caller (including singleflight waiters) opens its own fd; holding the
+// open fd then keeps the read immune to subsequent eviction.
+func (p *Engine) openCachedMaster(ctx context.Context, entry archive.Entry, pngPath string, master int) (*os.File, error) {
 	p.diskCache.pin(pngPath)
 	defer p.diskCache.unpin(pngPath)
 
 	for attempt := range 2 {
-		if !renderCacheFresh(pngPath, entry.Path) {
+		if !renderCacheExists(pngPath) {
 			if _, err, _ := p.renderSF.Do(pngPath, func() (any, error) {
-				if renderCacheFresh(pngPath, entry.Path) {
+				if renderCacheExists(pngPath) {
 					return nil, nil // a concurrent caller already rendered it
 				}
 				// Render detached from the requesting context: the flight's result
@@ -1085,17 +1084,8 @@ func (p *Engine) openCachedMaster(ctx context.Context, entry archive.Entry, pngP
 				case <-rctx.Done():
 					return nil, fmt.Errorf("render queue: %w", rctx.Err())
 				}
-				// Stat the artifact BEFORE rendering and stamp its mtime onto the
-				// finished PNG: if the reconciler overwrites the artifact while
-				// this render is in flight, the PNG (stamped with the old mtime)
-				// stays older than the new artifact and re-renders next request —
-				// otherwise the finished PNG's own mtime would mask the update.
-				srcInfo, statErr := os.Stat(entry.Path)
 				if err := p.renderer.Render(rctx, entry.Path, entry.Media, pngPath, master); err != nil {
 					return nil, err
-				}
-				if statErr == nil {
-					_ = os.Chtimes(pngPath, srcInfo.ModTime(), srcInfo.ModTime())
 				}
 				now := p.now()
 				p.diskCache.touch(pngPath, now)
@@ -1104,7 +1094,7 @@ func (p *Engine) openCachedMaster(ctx context.Context, entry archive.Entry, pngP
 				}
 				return nil, nil
 			}); err != nil {
-				return nil, nil, fmt.Errorf("broadsheet: render: %w", err)
+				return nil, fmt.Errorf("broadsheet: render: %w", err)
 			}
 		}
 
@@ -1113,17 +1103,12 @@ func (p *Engine) openCachedMaster(ctx context.Context, entry archive.Entry, pngP
 			if errors.Is(err, os.ErrNotExist) && attempt == 0 {
 				continue
 			}
-			return nil, nil, fmt.Errorf("broadsheet: open render: %w", err)
-		}
-		pngInfo, err := f.Stat()
-		if err != nil {
-			_ = f.Close()
-			return nil, nil, fmt.Errorf("broadsheet: stat render: %w", err)
+			return nil, fmt.Errorf("broadsheet: open render: %w", err)
 		}
 		p.diskCache.touch(pngPath, p.now())
-		return f, pngInfo, nil
+		return f, nil
 	}
-	return nil, nil, fmt.Errorf("broadsheet: open render: cached master evicted before read")
+	return nil, fmt.Errorf("broadsheet: open render: cached master evicted before read")
 }
 
 // cropPlan is the crop decision for one serve, resolved before decode so its
@@ -1334,20 +1319,10 @@ func WidthMaster(c Config) int {
 	return c.Width
 }
 
-// renderCacheFresh reports whether the cached PNG exists, is non-empty, and is
-// at least as new as the archived artifact it was rendered from. An archive
-// overwrite (a re-posted, corrected edition) makes the artifact newer than the
-// PNG and so invalidates it.
-func renderCacheFresh(pngPath, srcPath string) bool {
-	png, err := os.Stat(pngPath)
-	if err != nil || png.Size() == 0 {
-		return false
-	}
-	src, err := os.Stat(srcPath)
-	if err != nil {
-		// Artifact unreadable (e.g. pruned between listing and here): a
-		// re-render would fail anyway, so keep serving the cached PNG.
-		return true
-	}
-	return !png.ModTime().Before(src.ModTime())
+// renderCacheExists reports whether a non-empty cached master PNG exists at
+// pngPath. Freshness against archive overwrites is encoded directly in pngPath
+// via the archived artifact's nanosecond mtime.
+func renderCacheExists(pngPath string) bool {
+	fi, err := os.Stat(pngPath)
+	return err == nil && fi.Size() > 0
 }

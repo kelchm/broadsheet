@@ -6,6 +6,35 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Changed: permanent PDF archival by default and self-bounding render cache
+
+Archived source PDFs are now kept forever by default, archive writes are
+hardened against overwrites and unsafe cleanup, and the disposable PNG render
+cache is now self-bounded by size rather than edition age:
+
+- **Archive retention (`BROADSHEET_ARCHIVE_DAYS`):** defaults to infinite when
+  unset (and accepts `infinite`, which also fails closed on accidental rollback
+  to older integer-only binaries). Set a positive integer (e.g. `30`) to opt
+  into finite pruning. Go library callers now use `Config.ArchiveDays: 0`
+  (`broadsheet.ArchiveForever`, the zero value) for infinite retention; negative
+  or overflowing values return an error.
+- **Strict startup config parsing:** explicitly empty, `0`, `none`, `forever`,
+  negative, or overflowing `BROADSHEET_ARCHIVE_DAYS` values now fail fast
+  (exit `2`) instead of silently falling back to 14 days. Check Compose files
+  for `${BROADSHEET_ARCHIVE_DAYS:-}` patterns that pass an empty string.
+- **Self-bounding render cache (`BROADSHEET_CACHE_DIR`, `BROADSHEET_CACHE_MAX_SIZE`):**
+  rendered master PNGs are LRU-evicted down to a soft byte budget (default
+  `512Mi`, minimum `16Mi`) instead of expiring by edition date, and can be
+  pointed at a separate unbacked directory (such as a Kubernetes `emptyDir`) so
+  persistent volumes and backups only grow with archived PDFs. After moving
+  `BROADSHEET_CACHE_DIR`, delete any legacy `<BROADSHEET_DATA_DIR>/cache`
+  directory once to reclaim space.
+- **Archive durability & SQLite bounds:** differing same-day replacements now
+  preserve superseded bytes alongside (`<YYYYMMDD>.<mtime>.<ext>`) under a
+  cross-process `.archive.lock` with directory `fsync`s; finite `Prune` no
+  longer calls `os.RemoveAll` on unrecognized directories; `fetch_events` stays
+  internally bounded at 30 days.
+
 ### Changed: refreshed newspaper catalog
 
 Added 62 Freedom Forum papers that currently publish front pages, taking the

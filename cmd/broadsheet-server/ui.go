@@ -358,7 +358,7 @@ func handleUIArchive(p *broadsheet.Engine) http.HandlerFunc {
 		idx := p.ArchiveIndex()
 
 		// Columns: the union of archived dates, newest first, capped to keep
-		// the grid readable (retention bounds it anyway).
+		// the horizontal grid readable until paginated scrolling lands.
 		const maxColumns = 21
 		seen := map[string]bool{}
 		var dates []string

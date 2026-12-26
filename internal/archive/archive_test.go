@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -269,6 +270,9 @@ func TestPrune_SafeDirCleanupPreservesUnrecognizedFiles(t *testing.T) {
 }
 
 func TestPut_ConcurrentDistinctStoresPreserveAllRevisions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("cross-process archive flock is Unix-only")
+	}
 	root := t.TempDir()
 	const writers = 8
 
@@ -362,6 +366,33 @@ func TestPrune_RemovesNegativeTimestampSupersededRevision(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(s.Root, "legacy")); !os.IsNotExist(err) {
 		t.Errorf("emptied source dir should be reclaimed after pruning negative-timestamp revision; err = %v", err)
+	}
+}
+
+func TestPreserveSuperseded_DeduplicatesRetry(t *testing.T) {
+	s := &Store{Root: t.TempDir()}
+	e1, err := s.Put("ny-nyt", ed("2026-06-30", "v1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(e1.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Dir(e1.Path)
+	// Simulate repeated retries after a failed replace: preserving the same
+	// unchanged canonical file twice must not accumulate -1, -2 duplicate copies.
+	for range 3 {
+		if err := preserveSuperseded(e1.Path, fi, dir, "20260630", ".pdf", []byte("v1")); err != nil {
+			t.Fatalf("preserveSuperseded: %v", err)
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Errorf("dir has %d files after 3 preserve retries, want 2 (canonical + 1 backup)", len(entries))
 	}
 }
 

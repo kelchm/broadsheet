@@ -11,9 +11,8 @@ import (
 
 // renderCache tracks recency and enforces a soft byte budget over the on-disk
 // master render cache (<CacheDir>/<sourceID>/*.png). Access recency is kept in
-// memory so cache hits never modify file mtimes (which are stamped from the
-// archived artifact for overwrite detection and ETag validation); after a
-// restart, file mtimes serve as a natural fallback favoring newer editions.
+// memory so cache hits incur zero disk writes; after a restart, file creation
+// mtimes serve as a natural fallback favoring recently rendered masters.
 type renderCache struct {
 	root     string
 	maxBytes int64

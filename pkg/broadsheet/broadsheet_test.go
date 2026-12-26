@@ -719,10 +719,11 @@ func TestNew_RetentionValidationAndDecoupling(t *testing.T) {
 		if _, err := p.RenderEdition(context.Background(), "a", oldDate); err != nil {
 			t.Fatalf("RenderEdition: %v", err)
 		}
-		cachedPNG := filepath.Join(cacheDir, "a", "20200115.w64.png")
-		if _, err := os.Stat(cachedPNG); err != nil {
-			t.Fatalf("expected render in custom CacheDir: %v", err)
+		cachedMatches, err := filepath.Glob(filepath.Join(cacheDir, "a", "20200115.*.w64.png"))
+		if err != nil || len(cachedMatches) != 1 {
+			t.Fatalf("expected 1 render in custom CacheDir, got %v (err %v)", cachedMatches, err)
 		}
+		cachedPNG := cachedMatches[0]
 		if _, err := os.Stat(filepath.Join(dataDir, "cache")); !os.IsNotExist(err) {
 			t.Errorf("default DataDir/cache should not be created when CacheDir is set")
 		}
@@ -810,7 +811,7 @@ func TestNew_RetentionValidationAndDecoupling(t *testing.T) {
 }
 
 func TestDiskCache_LRUEvictionTempCleanupAndVariantFastPath(t *testing.T) {
-	t.Run("evicts least-recently-used PNGs, respects keepPath, preserves non-PNG", func(t *testing.T) {
+	t.Run("evicts least-recently-used PNGs, respects pins, preserves non-PNG", func(t *testing.T) {
 		root := t.TempDir()
 		dir := filepath.Join(root, "ny-nyt")
 		if err := os.MkdirAll(dir, 0o750); err != nil {
@@ -905,7 +906,7 @@ func TestDiskCache_LRUEvictionTempCleanupAndVariantFastPath(t *testing.T) {
 			DataDir:       dataDir,
 			CacheDir:      cacheDir,
 			Width:         64,
-			CacheMaxBytes: 1, // keeps only the just-rendered master (keepPath)
+			CacheMaxBytes: 1, // keeps only the currently pinned master during write eviction
 			Sources:       []Source{{ID: "a", DisplayName: "A"}},
 		})
 		if err != nil {
@@ -919,21 +920,22 @@ func TestDiskCache_LRUEvictionTempCleanupAndVariantFastPath(t *testing.T) {
 		if _, err := p.RenderEdition(context.Background(), "a", dates[0], RenderOptions{OutputWidth: 32}); err != nil {
 			t.Fatalf("render day 1: %v", err)
 		}
-		master1 := filepath.Join(cacheDir, "a", "20260601.w64.png")
-		if _, err := os.Stat(master1); err != nil {
-			t.Fatalf("day 1 master should exist right after render: %v", err)
+		m1, err := filepath.Glob(filepath.Join(cacheDir, "a", "20260601.*.w64.png"))
+		if err != nil || len(m1) != 1 {
+			t.Fatalf("day 1 master should exist right after render, got %v (err %v)", m1, err)
 		}
+		master1 := m1[0]
 
-		// Render day 2: write-time eviction immediately removes day 1's master PNG.
+		// Render day 2: write-time eviction immediately removes day 1's unpinned master PNG.
 		if _, err := p.RenderEdition(context.Background(), "a", dates[1], RenderOptions{OutputWidth: 32}); err != nil {
 			t.Fatalf("render day 2: %v", err)
 		}
 		if _, err := os.Stat(master1); !os.IsNotExist(err) {
 			t.Error("day 1 master should have been evicted on day 2 write")
 		}
-		master2 := filepath.Join(cacheDir, "a", "20260602.w64.png")
-		if _, err := os.Stat(master2); err != nil {
-			t.Fatalf("day 2 master (keepPath) should survive: %v", err)
+		m2, err := filepath.Glob(filepath.Join(cacheDir, "a", "20260602.*.w64.png"))
+		if err != nil || len(m2) != 1 {
+			t.Fatalf("day 2 pinned master should survive write eviction, got %v (err %v)", m2, err)
 		}
 
 		// Re-requesting day 1's thumbnail hits variantCache via PDF stat WITHOUT
@@ -1096,8 +1098,9 @@ func TestServe_SurvivesConcurrentCacheEviction(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		// CacheMaxBytes: 1 keeps oldDate's master during its own render (keepPath),
-		// then a background Poll eviction removes it while serve() waits on composeSem.
+		// CacheMaxBytes: 1 keeps oldDate's master pinned during openCachedMaster,
+		// then a background Poll eviction removes it after unpin while serve()
+		// waits on composeSem.
 		p, err := New(Config{
 			DataDir:       dataDir,
 			CacheDir:      cacheDir,
@@ -1118,7 +1121,6 @@ func TestServe_SurvivesConcurrentCacheEviction(t *testing.T) {
 		}
 		opened := make(chan struct{})
 		p.onMasterOpen = func() { close(opened) }
-		cachedPNG := filepath.Join(cacheDir, "a", "20200115.w64.png")
 
 		type result struct {
 			res *Result
@@ -1136,13 +1138,13 @@ func TestServe_SurvivesConcurrentCacheEviction(t *testing.T) {
 			t.Fatal("timed out waiting for serve() to open cached PNG")
 		}
 
-		// Background Poll runs pruneDiskCache with keepPath="" and evicts cachedPNG.
+		// Background Poll runs pruneDiskCache and evicts the now-unpinned master PNG.
 		p.reconciler.SourcesFn = func() []source.Source { return nil }
 		p.reconciler.Now = func() time.Time { return time.Date(2026, 6, 30, 12, 0, 0, 0, time.UTC) }
 		p.Poll(context.Background())
 
-		if _, err := os.Stat(cachedPNG); !os.IsNotExist(err) {
-			t.Fatalf("expected Poll to evict over-budget cached PNG, stat err = %v", err)
+		if left, err := filepath.Glob(filepath.Join(cacheDir, "a", "20200115.*.w64.png")); err != nil || len(left) != 0 {
+			t.Fatalf("expected Poll to evict over-budget cached PNG, got %v (err %v)", left, err)
 		}
 
 		// Release composeSem: serve() must finish cleanly from its open fd.
@@ -1243,11 +1245,76 @@ func TestNew_NormalizesCacheDirWithSymlinkParent(t *testing.T) {
 		t.Fatalf("render d2: %v", err)
 	}
 	// Eviction must see the same directory serve() wrote to, so d1 is gone and d2 remains.
-	if _, err := os.Stat(filepath.Join(srvDir, "cache", "a", "20260601.w64.png")); !os.IsNotExist(err) {
-		t.Errorf("d1 master in normalized cache dir should have been evicted; stat err = %v", err)
+	if m1, err := filepath.Glob(filepath.Join(srvDir, "cache", "a", "20260601.*.w64.png")); err != nil || len(m1) != 0 {
+		t.Errorf("d1 master in normalized cache dir should have been evicted; got %v (err %v)", m1, err)
 	}
-	if _, err := os.Stat(filepath.Join(srvDir, "cache", "a", "20260602.w64.png")); err != nil {
-		t.Errorf("d2 master should exist in normalized cache dir: %v", err)
+	if m2, err := filepath.Glob(filepath.Join(srvDir, "cache", "a", "20260602.*.w64.png")); err != nil || len(m2) != 1 {
+		t.Errorf("d2 master should exist in normalized cache dir; got %v (err %v)", m2, err)
+	}
+}
+
+func TestServe_CoarseCacheFilesystemTimestampDoesNotBreakHitsOrETags(t *testing.T) {
+	// Freshness and ETag identity come from the archive mtime encoded in the
+	// cache filename, never from the cache PNG's own filesystem mtime. Truncating
+	// the cached PNG's mtime (simulating a coarser cache filesystem) must neither
+	// cause repeated re-rasterization nor collapse sub-second archive corrections
+	// onto the same ETag/variant.
+	p, arch, date := newTestEngine(t, "a")
+	fake := &fakeRasterizer{}
+	p.renderer.Rasterizer = fake
+
+	// Overwrite with a PDF so fakeRasterizer handles rendering.
+	if _, err := arch.Put("a", source.Edition{
+		Date: date, Media: source.MediaPDF, Data: []byte("%PDF-v1"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Remove the initial .png so Get/Newest resolves the .pdf unambiguously.
+	_ = os.Remove(filepath.Join(arch.Root, "a", date.Format("20060102")+".png"))
+
+	r1, err := p.RenderFor(context.Background(), "a", RenderOptions{OutputWidth: 32})
+	if err != nil {
+		t.Fatalf("first render: %v", err)
+	}
+	if fake.calls != 1 {
+		t.Fatalf("rasterizer calls = %d, want 1", fake.calls)
+	}
+
+	// Simulate a coarse cache filesystem truncating the PNG mtime far behind
+	// the archived PDF's nanosecond mtime.
+	matches, err := filepath.Glob(filepath.Join(p.cacheDir, "a", "*.w64.png"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("expected 1 cached master, got %v (err %v)", matches, err)
+	}
+	coarse := time.Unix(1, 0).UTC()
+	if err := os.Chtimes(matches[0], coarse, coarse); err != nil {
+		t.Fatal(err)
+	}
+
+	// A different output width misses variantCache and hits the disk master:
+	// must NOT re-rasterize despite png.ModTime() << src.ModTime().
+	if _, err := p.RenderFor(context.Background(), "a", RenderOptions{OutputWidth: 40}); err != nil {
+		t.Fatalf("second render: %v", err)
+	}
+	if fake.calls != 1 {
+		t.Errorf("rasterizer calls = %d, want 1 (coarse cache mtime must not trigger re-render)", fake.calls)
+	}
+
+	// Sub-second archive correction: must miss both caches and produce a new ETag.
+	if _, err := arch.Put("a", source.Edition{
+		Date: date, Media: source.MediaPDF, Data: []byte("%PDF-v2"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r2, err := p.RenderFor(context.Background(), "a", RenderOptions{OutputWidth: 32})
+	if err != nil {
+		t.Fatalf("post-correction render: %v", err)
+	}
+	if fake.calls != 2 {
+		t.Errorf("rasterizer calls after correction = %d, want 2", fake.calls)
+	}
+	if r2.ETag == r1.ETag {
+		t.Errorf("ETag stayed %s across sub-second correction", r2.ETag)
 	}
 }
 

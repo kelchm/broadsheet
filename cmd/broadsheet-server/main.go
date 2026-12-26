@@ -181,6 +181,7 @@ func main() {
 	if effectiveCacheDir == "" {
 		effectiveCacheDir = filepath.Join(sc.DataDir, "cache")
 	}
+	effectiveCacheDir = filepath.Clean(effectiveCacheDir)
 	go func() {
 		logger.Info("broadsheet-server listening",
 			"addr", addr,

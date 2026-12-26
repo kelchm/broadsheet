@@ -123,10 +123,12 @@ func (s *Store) Put(sourceID string, ed source.Edition) (Entry, error) {
 			}
 			return Entry{SourceID: sourceID, Date: dayUTC(ed.Date), Media: ed.Media, Path: dst}, nil
 		}
-		if fi, statErr := os.Stat(dst); statErr == nil {
-			prevMtime = fi.ModTime()
+		fi, statErr := os.Stat(dst)
+		if statErr != nil {
+			return Entry{}, fmt.Errorf("archive: stat existing %s: %w", dst, statErr)
 		}
-		if err := preserveSuperseded(dst, dir, dayStr, extStr, existing); err != nil {
+		prevMtime = fi.ModTime()
+		if err := preserveSuperseded(dst, fi, dir, dayStr, extStr, existing); err != nil {
 			return Entry{}, fmt.Errorf("archive: preserve superseded %s: %w", dst, err)
 		}
 	} else if err != nil && !os.IsNotExist(err) {
@@ -172,12 +174,12 @@ func ensureMtimeAfter(path string, prev time.Time) error {
 // preserveSuperseded saves the existing file at dst under a unique
 // <YYYYMMDD>.<mtime>[-<seq>].<ext> name before dst is atomically replaced.
 // Listings and lookups ignore non-8-digit stems, so the canonical edition stays
-// unambiguous while prior bytes remain recoverable on disk.
-func preserveSuperseded(dst, dir, dayStr, extStr string, existing []byte) error {
-	ts := time.Now().UTC().UnixNano()
-	if fi, err := os.Stat(dst); err == nil {
-		ts = fi.ModTime().UTC().UnixNano()
-	}
+// unambiguous while prior bytes remain recoverable on disk. If a matching
+// revision with the same inode or identical bytes already exists (e.g. a retry
+// after a failed replace), it re-syncs the directory without creating a
+// duplicate copy.
+func preserveSuperseded(dst string, dstInfo os.FileInfo, dir, dayStr, extStr string, existing []byte) error {
+	ts := dstInfo.ModTime().UTC().UnixNano()
 	for seq := 0; ; seq++ {
 		name := fmt.Sprintf("%s.%d%s", dayStr, ts, extStr)
 		if seq > 0 {
@@ -189,14 +191,28 @@ func preserveSuperseded(dst, dir, dayStr, extStr string, existing []byte) error 
 			return syncDir(dir)
 		}
 		if os.IsExist(err) {
+			if alreadyPreserved(backup, dstInfo, existing) {
+				return syncDir(dir)
+			}
 			continue
 		}
 		// Fallback for filesystems without hardlink support.
 		if _, statErr := os.Stat(backup); statErr == nil {
+			if alreadyPreserved(backup, dstInfo, existing) {
+				return syncDir(dir)
+			}
 			continue
 		}
 		return writeAtomic(backup, existing, time.Time{})
 	}
+}
+
+func alreadyPreserved(backup string, dstInfo os.FileInfo, existing []byte) bool {
+	if bi, err := os.Stat(backup); err == nil && os.SameFile(dstInfo, bi) {
+		return true
+	}
+	b, err := os.ReadFile(backup) //nolint:gosec // G304: internal archive backup path under s.Root
+	return err == nil && bytes.Equal(b, existing)
 }
 
 // parseSupersededDate parses filenames produced by preserveSuperseded
@@ -528,17 +544,18 @@ func writeAtomic(dst string, data []byte, minMtime time.Time) error {
 		_ = tmp.Close()
 		return fmt.Errorf("archive: write: %w", err)
 	}
+	if !minMtime.IsZero() {
+		if err := ensureMtimeAfter(tmpName, minMtime); err != nil {
+			_ = tmp.Close()
+			return fmt.Errorf("archive: advance mtime %s: %w", dst, err)
+		}
+	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		return fmt.Errorf("archive: sync: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("archive: close: %w", err)
-	}
-	if !minMtime.IsZero() {
-		if err := ensureMtimeAfter(tmpName, minMtime); err != nil {
-			return fmt.Errorf("archive: advance mtime %s: %w", dst, err)
-		}
 	}
 	if err := os.Rename(tmpName, dst); err != nil {
 		return fmt.Errorf("archive: rename %s: %w", dst, err)
