@@ -1,8 +1,10 @@
 package archive
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -138,6 +140,360 @@ func TestName_RoundTripAndNotAnEdition(t *testing.T) {
 	}
 	if got := s.Name("x"); got != "X Herald" {
 		t.Errorf("Name after rename = %q, want X Herald", got)
+	}
+}
+
+func TestPut_PreservesSupersededBytes(t *testing.T) {
+	s := &Store{Root: t.TempDir()}
+	dir := filepath.Join(s.Root, "ny-nyt")
+
+	e1, err := s.Put("ny-nyt", ed("2026-06-30", "version-1"))
+	if err != nil {
+		t.Fatalf("Put v1: %v", err)
+	}
+	// Identical re-write must not create a revision file.
+	if _, err := s.Put("ny-nyt", ed("2026-06-30", "version-1")); err != nil {
+		t.Fatalf("Put v1 repeat: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("after identical rewrite: %d files (err %v), want 1", len(entries), err)
+	}
+
+	// Replacing with different bytes preserves version-1 alongside version-2.
+	if _, err := s.Put("ny-nyt", ed("2026-06-30", "version-2")); err != nil {
+		t.Fatalf("Put v2: %v", err)
+	}
+	// A third distinct write must preserve version-2 without clobbering version-1.
+	if _, err := s.Put("ny-nyt", ed("2026-06-30", "version-3")); err != nil {
+		t.Fatalf("Put v3: %v", err)
+	}
+
+	got, err := os.ReadFile(e1.Path)
+	if err != nil {
+		t.Fatalf("read canonical: %v", err)
+	}
+	if string(got) != "version-3" {
+		t.Errorf("canonical bytes = %q, want version-3", got)
+	}
+
+	// List and Newest still report only the single canonical edition.
+	if list := s.List("ny-nyt"); len(list) != 1 {
+		t.Errorf("List len = %d, want 1 (superseded files ignored)", len(list))
+	}
+	if newest, ok := s.Newest("ny-nyt"); !ok || newest.Path != e1.Path {
+		t.Errorf("Newest = %+v (%v), want canonical %s", newest, ok, e1.Path)
+	}
+
+	// Both prior versions must be present on disk as separate revision files.
+	entries, err = os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("dir has %d files, want 3 (canonical + 2 superseded revisions)", len(entries))
+	}
+	seen := map[string]bool{}
+	for _, f := range entries {
+		b, err := os.ReadFile(filepath.Join(dir, f.Name())) //nolint:gosec // G304: reading files created in t.TempDir()
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen[string(b)] = true
+	}
+	for _, want := range []string{"version-1", "version-2", "version-3"} {
+		if !seen[want] {
+			t.Errorf("missing preserved bytes %q in archive dir (saw %v)", want, seen)
+		}
+	}
+}
+
+func TestPrune_SafeDirCleanupPreservesUnrecognizedFiles(t *testing.T) {
+	s := &Store{Root: t.TempDir()}
+
+	// Unrecognized nested directory (no date-named files at top level) must NEVER
+	// be recursively deleted by Prune.
+	nestedFile := filepath.Join(s.Root, "movies", "Film", "film.mkv")
+	if err := os.MkdirAll(filepath.Dir(nestedFile), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nestedFile, []byte("video"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// A source dir holding an aged edition AND unrecognized files — including
+	// date-shaped non-archive names — must prune only recognized archive files.
+	_, _ = s.Put("mixed", ed("2026-06-10", "old-v1"))
+	_, _ = s.Put("mixed", ed("2026-06-10", "old-v2")) // creates superseded revision too
+	unrecognized := []string{
+		filepath.Join(s.Root, "mixed", "notes.txt"),
+		filepath.Join(s.Root, "mixed", "20200101.txt"),
+		filepath.Join(s.Root, "mixed", "20200101.123.csv"),
+		filepath.Join(s.Root, "mixed", "20200101"),
+	}
+	for _, p := range unrecognized {
+		if err := os.WriteFile(p, []byte("keep me"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// A source dir whose aged edition + superseded revision age out with only
+	// .meta.json and .tmp-* left IS cleanly reclaimed.
+	_, _ = s.Put("gone", ed("2026-06-10", "gone-v1"))
+	_, _ = s.Put("gone", ed("2026-06-10", "gone-v2"))
+	_ = s.SetName("gone", "Gone Gazette")
+	if err := os.WriteFile(filepath.Join(s.Root, "gone", ".tmp-orphan"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	now := mustDay("2026-06-30")
+	removed, err := s.Prune(14*24*time.Hour, now)
+	if err != nil {
+		t.Fatalf("Prune: %v", err)
+	}
+	// 2 files in "mixed" (canonical + superseded) + 2 files in "gone" (canonical + superseded).
+	if removed != 4 {
+		t.Errorf("removed = %d, want 4", removed)
+	}
+	if _, err := os.Stat(nestedFile); err != nil {
+		t.Errorf("unrecognized nested directory was deleted: %v", err)
+	}
+	for _, p := range unrecognized {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("unrecognized file %s was deleted: %v", filepath.Base(p), err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(s.Root, "gone")); !os.IsNotExist(err) {
+		t.Errorf("emptied broadsheet-only dir should be reclaimed; stat err = %v", err)
+	}
+}
+
+func TestPut_ConcurrentDistinctStoresPreserveAllRevisions(t *testing.T) {
+	root := t.TempDir()
+	const writers = 8
+
+	var wg sync.WaitGroup
+	errs := make([]error, writers)
+	for i := range writers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// Distinct Store instance per goroutine exercises the cross-process
+			// filesystem lock rather than only in-memory Store.mu.
+			s := &Store{Root: root}
+			_, errs[i] = s.Put("ny-nyt", ed("2026-06-30", fmt.Sprintf("rev-%d", i)))
+		}()
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("writer %d: %v", i, err)
+		}
+	}
+
+	dir := filepath.Join(root, "ny-nyt")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != writers {
+		t.Fatalf("got %d files, want %d (1 canonical + %d preserved revisions)", len(entries), writers, writers-1)
+	}
+	seen := map[string]bool{}
+	for _, f := range entries {
+		b, err := os.ReadFile(filepath.Join(dir, f.Name())) //nolint:gosec // G304: reading files created in t.TempDir()
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen[string(b)] = true
+	}
+	for i := range writers {
+		want := fmt.Sprintf("rev-%d", i)
+		if !seen[want] {
+			t.Errorf("lost revision %q under concurrent distinct-Store writes", want)
+		}
+	}
+}
+
+func TestPut_ReplacementAdvancesMtime(t *testing.T) {
+	s := &Store{Root: t.TempDir()}
+	e1, err := s.Put("ny-nyt", ed("2026-06-30", "v1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fi1, err := os.Stat(e1.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e2, err := s.Put("ny-nyt", ed("2026-06-30", "v2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fi2, err := os.Stat(e2.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !fi2.ModTime().After(fi1.ModTime()) {
+		t.Errorf("replacement mtime %v is not strictly after prior mtime %v", fi2.ModTime(), fi1.ModTime())
+	}
+}
+
+func TestPrune_NonPositiveDisablesPruning(t *testing.T) {
+	s := &Store{Root: t.TempDir()}
+	_, _ = s.Put("ny-nyt", ed("2020-01-01", "ancient"))
+	_ = s.SetName("ny-nyt", "The New York Times")
+	now := mustDay("2026-06-30")
+
+	for _, ret := range []time.Duration{0, -24 * time.Hour} {
+		removed, err := s.Prune(ret, now)
+		if err != nil {
+			t.Fatalf("Prune(%v): %v", ret, err)
+		}
+		if removed != 0 {
+			t.Errorf("Prune(%v) removed = %d, want 0", ret, removed)
+		}
+		if !s.Has("ny-nyt", mustDay("2020-01-01")) {
+			t.Errorf("Prune(%v) deleted ancient edition", ret)
+		}
+		if got := s.Name("ny-nyt"); got != "The New York Times" {
+			t.Errorf("Prune(%v) lost label, got %q", ret, got)
+		}
+	}
+}
+
+func TestNewest_ReverseScanEdgeCases(t *testing.T) {
+	s := &Store{Root: t.TempDir()}
+	dir := filepath.Join(s.Root, "ny-nyt")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-date files sorting before and after YYYYMMDD, invalid calendar dates,
+	// a date-named subdirectory, and a zero-byte newer file must all be skipped.
+	_, _ = s.Put("ny-nyt", ed("2026-06-28", "older"))
+	e29, err := s.Put("ny-nyt", ed("2026-06-29", "latest-valid"))
+	if err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	_ = s.SetName("ny-nyt", "The New York Times")
+	for _, f := range []struct {
+		name string
+		data []byte
+	}{
+		{".tmp-abc", []byte("partial")},
+		{"20260630.pdf", nil},             // newer date, zero bytes -> skip
+		{"20260230.pdf", []byte("bogus")}, // invalid calendar date -> skip
+		{"99999999.pdf", []byte("bogus")}, // invalid date sorting after valid -> skip
+		{"notes.txt", []byte("hello")},    // non-date sorting after digits -> skip
+		{"zzz.pdf", []byte("hello")},      // non-date sorting after digits -> skip
+	} {
+		if err := os.WriteFile(filepath.Join(dir, f.name), f.data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(dir, "20990101"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	got, ok := s.Newest("ny-nyt")
+	if !ok {
+		t.Fatal("Newest returned false, want 20260629")
+	}
+	if got.Date.Format(dateLayout) != "20260629" || got.Path != e29.Path {
+		t.Errorf("Newest = %+v, want %+v", got, e29)
+	}
+}
+
+func TestNewest_MatchesLastOfList(t *testing.T) {
+	type fileSpec struct {
+		name      string
+		data      []byte
+		symlinkTo string
+	}
+	cases := []struct {
+		name  string
+		files []fileSpec
+	}{
+		{
+			name:  "empty dir",
+			files: nil,
+		},
+		{
+			name: "same-date pdf and png",
+			files: []fileSpec{
+				{name: "20260629.pdf", data: []byte("pdf29")},
+				{name: "20260630.pdf", data: []byte("pdf30")},
+				{name: "20260630.png", data: []byte("png30")},
+			},
+		},
+		{
+			name: "uppercase extensions",
+			files: []fileSpec{
+				{name: "20260629.PDF", data: []byte("pdf29")},
+				{name: "20260630.PNG", data: []byte("png30")},
+			},
+		},
+		{
+			name: "dangling symlink on newest date",
+			files: []fileSpec{
+				{name: "20260628.pdf", data: []byte("pdf28")},
+				{name: "20260630.pdf", symlinkTo: "/nonexistent/edition.pdf"},
+			},
+		},
+		{
+			name: "multiple newer zero-byte files",
+			files: []fileSpec{
+				{name: "20260627.pdf", data: []byte("valid")},
+				{name: "20260628.pdf", data: nil},
+				{name: "20260629.pdf", data: nil},
+				{name: "20260630.pdf", data: nil},
+			},
+		},
+		{
+			name: "only non-date files",
+			files: []fileSpec{
+				{name: ".meta.json", data: []byte(`{"name":"Test"}`)},
+				{name: "readme.txt", data: []byte("hi")},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Store{Root: t.TempDir()}
+			dir := filepath.Join(s.Root, "src")
+			if err := os.MkdirAll(dir, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range tc.files {
+				p := filepath.Join(dir, f.name)
+				if f.symlinkTo != "" {
+					if err := os.Symlink(f.symlinkTo, p); err != nil {
+						t.Fatal(err)
+					}
+					continue
+				}
+				if err := os.WriteFile(p, f.data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			list := s.List("src")
+			got, ok := s.Newest("src")
+			if len(list) == 0 {
+				if ok {
+					t.Fatalf("Newest = %+v, true; want false (List is empty)", got)
+				}
+				return
+			}
+			want := list[len(list)-1]
+			if !ok {
+				t.Fatalf("Newest returned false; want %+v", want)
+			}
+			if got != want {
+				t.Errorf("Newest = %+v, want %+v (last of List)", got, want)
+			}
+		})
 	}
 }
 

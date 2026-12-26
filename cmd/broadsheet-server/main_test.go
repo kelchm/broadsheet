@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -808,4 +809,145 @@ func TestUI_ArchivePage(t *testing.T) {
 	if !strings.Contains(html, "Jun 30") {
 		t.Error("archive grid missing the date column header")
 	}
+}
+
+func TestParseArchiveDays(t *testing.T) {
+	maxStr := strconv.Itoa(broadsheet.MaxRetentionDays)
+	overStr := strconv.Itoa(broadsheet.MaxRetentionDays + 1)
+
+	cases := []struct {
+		name    string
+		raw     string
+		want    int
+		wantErr bool
+	}{
+		{"one day", "1", 1, false},
+		{"14 days", "14", 14, false},
+		{"one year", "365", 365, false},
+		{"max", maxStr, broadsheet.MaxRetentionDays, false},
+		{"infinite", "infinite", broadsheet.ArchiveForever, false},
+		{"INFINITE trimmed", "  INFINITE  ", broadsheet.ArchiveForever, false},
+		{"zero rejected (rollback hazard)", "0", 0, true},
+		{"none rejected (ambiguous)", "none", 0, true},
+		{"forever rejected", "forever", 0, true},
+		{"negative", "-1", 0, true},
+		{"negative zero", "-0", 0, true},
+		{"overflow", overStr, 0, true},
+		{"huge overflow", "99999999999999999999999", 0, true},
+		{"empty", "", 0, true},
+		{"whitespace", "   ", 0, true},
+		{"garbage", "abc", 0, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseArchiveDays(tc.raw)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("parseArchiveDays(%q) = %d, nil; want error", tc.raw, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseArchiveDays(%q) unexpected error: %v", tc.raw, err)
+			}
+			if got != tc.want {
+				t.Errorf("parseArchiveDays(%q) = %d, want %d", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFormatRetentionDays(t *testing.T) {
+	if got := formatRetentionDays(broadsheet.ArchiveForever); got != "infinite" {
+		t.Errorf("formatRetentionDays(ArchiveForever) = %q, want infinite", got)
+	}
+	if got := formatRetentionDays(30); got != "30" {
+		t.Errorf("formatRetentionDays(30) = %q, want 30", got)
+	}
+}
+
+func TestParseServerConfig(t *testing.T) {
+	t.Run("defaults keep archive forever with 512Mi cache", func(t *testing.T) {
+		sc, legacy, err := parseServerConfig(nil)
+		if err != nil {
+			t.Fatalf("parseServerConfig(nil): %v", err)
+		}
+		if sc.ArchiveDays != broadsheet.ArchiveForever {
+			t.Errorf("ArchiveDays = %d, want ArchiveForever (0)", sc.ArchiveDays)
+		}
+		if sc.CacheMaxBytes != broadsheet.DefaultCacheMaxBytes {
+			t.Errorf("CacheMaxBytes = %d, want %d", sc.CacheMaxBytes, broadsheet.DefaultCacheMaxBytes)
+		}
+		if sc.DataDir != "./data" || sc.CacheDir != "" {
+			t.Errorf("dirs = (data=%q, cache=%q), want (./data, '')", sc.DataDir, sc.CacheDir)
+		}
+		if len(legacy) != 0 {
+			t.Errorf("legacy = %v, want empty", legacy)
+		}
+	})
+
+	t.Run("explicit infinite archive and custom cache dir/size", func(t *testing.T) {
+		sc, _, err := parseServerConfig([]string{
+			"BROADSHEET_DATA_DIR=/data",
+			"BROADSHEET_CACHE_DIR= /cache ",
+			"BROADSHEET_ARCHIVE_DAYS=infinite",
+			"BROADSHEET_CACHE_MAX_SIZE=1Gi",
+		})
+		if err != nil {
+			t.Fatalf("parseServerConfig: %v", err)
+		}
+		if sc.ArchiveDays != broadsheet.ArchiveForever {
+			t.Errorf("ArchiveDays = %d, want ArchiveForever", sc.ArchiveDays)
+		}
+		if sc.CacheMaxBytes != 1<<30 {
+			t.Errorf("CacheMaxBytes = %d, want 1GiB", sc.CacheMaxBytes)
+		}
+		if sc.CacheDir != "/cache" {
+			t.Errorf("CacheDir = %q, want /cache", sc.CacheDir)
+		}
+	})
+
+	t.Run("explicitly empty retention or cache size fails fast", func(t *testing.T) {
+		for _, env := range [][]string{
+			{"BROADSHEET_ARCHIVE_DAYS="},
+			{"BROADSHEET_ARCHIVE_DAYS=   "},
+			{"BROADSHEET_CACHE_MAX_SIZE="},
+			{"BROADSHEET_CACHE_MAX_SIZE=   "},
+			{"PAPERBOY_ARCHIVE_DAYS=infinite", "BROADSHEET_ARCHIVE_DAYS="},
+		} {
+			if sc, _, err := parseServerConfig(env); err == nil {
+				t.Errorf("parseServerConfig(%v) succeeded (%+v), want error", env, sc)
+			}
+		}
+	})
+
+	t.Run("legacy PAPERBOY_ARCHIVE_DAYS maps when BROADSHEET counterpart unset", func(t *testing.T) {
+		sc, legacy, err := parseServerConfig([]string{"PAPERBOY_ARCHIVE_DAYS=30"})
+		if err != nil {
+			t.Fatalf("parseServerConfig: %v", err)
+		}
+		if sc.ArchiveDays != 30 {
+			t.Errorf("ArchiveDays = %d, want 30", sc.ArchiveDays)
+		}
+		if len(legacy) != 1 || legacy[0] != "PAPERBOY_ARCHIVE_DAYS" {
+			t.Errorf("legacy = %v, want [PAPERBOY_ARCHIVE_DAYS]", legacy)
+		}
+	})
+
+	t.Run("BROADSHEET_ARCHIVE_DAYS takes precedence over legacy PAPERBOY_ARCHIVE_DAYS", func(t *testing.T) {
+		sc, legacy, err := parseServerConfig([]string{
+			"PAPERBOY_ARCHIVE_DAYS=7",
+			"BROADSHEET_ARCHIVE_DAYS=infinite",
+		})
+		if err != nil {
+			t.Fatalf("parseServerConfig: %v", err)
+		}
+		if sc.ArchiveDays != broadsheet.ArchiveForever {
+			t.Errorf("ArchiveDays = %d, want ArchiveForever", sc.ArchiveDays)
+		}
+		if len(legacy) != 0 {
+			t.Errorf("legacy = %v, want empty when BROADSHEET_* is set", legacy)
+		}
+	})
 }

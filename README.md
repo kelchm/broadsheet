@@ -61,7 +61,8 @@ for each source:
                        hold a current edition (UTC yesterday/today/tomorrow)
     304 = unchanged    404 = nothing there    200 = a new edition
   archive anything new (filed under its Last-Modified date)
-  prune editions older than BROADSHEET_ARCHIVE_DAYS
+  prune archived editions older than BROADSHEET_ARCHIVE_DAYS (when configured)
+  trim cached renders to BROADSHEET_CACHE_MAX_SIZE and bound health history (30d)
 ```
 
 ### Serving a request (no network)
@@ -146,10 +147,12 @@ Everything's an env var:
 | Var | Default | What it does |
 |---|---|---|
 | `BROADSHEET_PORT` | `8080` | HTTP port |
-| `BROADSHEET_DATA_DIR` | `./data` | Holds `archive/` (PDFs), `cache/` (PNGs), and `broadsheet.db` |
+| `BROADSHEET_DATA_DIR` | `./data` | Holds `archive/` (durable PDFs), `broadsheet.db`, and default `cache/` |
+| `BROADSHEET_CACHE_DIR` | `<BROADSHEET_DATA_DIR>/cache` | Dedicated directory for disposable PNG renders (do not share with unrelated files); point at an `emptyDir` or unbacked volume to keep renders off backed-up storage |
+| `BROADSHEET_CACHE_MAX_SIZE` | `512Mi` | Soft byte budget for cached master PNGs (LRU eviction after writes and on reconcile; e.g. `256Mi`, `1Gi`, minimum `16Mi`) |
 | `BROADSHEET_WIDTH` | `1600` | Master width — what we cache at. `?w=` resizes down from here. |
 | `BROADSHEET_POLL_INTERVAL` | `30m` | How often the background loop checks upstream |
-| `BROADSHEET_ARCHIVE_DAYS` | `14` | How many days of editions to keep |
+| `BROADSHEET_ARCHIVE_DAYS` | `infinite` | Keep archived source PDFs forever by default (unset or `infinite`). Set a positive integer (e.g. `30`) to opt into pruning older editions. Setting `infinite` explicitly also fails closed if a deployment accidentally rolls back to an older integer-only image (leaving it unset would fall back to their old 14-day default). |
 | `BROADSHEET_CROP` | `auto` | `auto` trims each page to its content bounds (safe — whitespace and printer's marks only); `off` serves the full master |
 | `BROADSHEET_ADMIN_TOKEN` | *(unset)* | When set, mutating `/api/v1` calls require `Authorization: Bearer <token>`. Set it before exposing the server beyond a trusted network. |
 | `BROADSHEET_LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |

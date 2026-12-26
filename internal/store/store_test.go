@@ -354,6 +354,23 @@ func TestPruneFetchEvents_KeepsNewestSuccessAndFailure(t *testing.T) {
 	}
 }
 
+func TestPruneFetchEvents_NonPositiveDisablesPruning(t *testing.T) {
+	s := open(t)
+	now := time.Date(2026, 6, 30, 12, 0, 0, 0, time.UTC)
+	if err := s.RecordSuccess("a", now.AddDate(-1, 0, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordSuccess("a", now); err != nil {
+		t.Fatal(err)
+	}
+	for _, ret := range []time.Duration{0, -time.Hour} {
+		n, err := s.PruneFetchEvents(ret, now)
+		if err != nil || n != 0 {
+			t.Fatalf("PruneFetchEvents(%v) = %d, %v; want 0, nil", ret, n, err)
+		}
+	}
+}
+
 func TestHealthSnapshot_PollVsStore(t *testing.T) {
 	s := open(t)
 	base := time.Date(2026, 6, 30, 10, 0, 0, 0, time.UTC)
