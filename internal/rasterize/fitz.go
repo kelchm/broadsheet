@@ -7,7 +7,9 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
+	"sync"
 
 	"github.com/gen2brain/go-fitz"
 
@@ -31,49 +33,97 @@ func NewFitz() *FitzRasterizer {
 	return &FitzRasterizer{}
 }
 
+// Serializing renders alone lets Go spread MuPDF allocations across OS
+// threads, leaving a glibc malloc arena resident on each. Share one pinned
+// worker across all FitzRasterizers for the lifetime of the process.
+var fitzWorker = sync.OnceValue(func() chan<- func() {
+	jobs := make(chan func())
+	go func() {
+		runtime.LockOSThread()
+		for job := range jobs {
+			job()
+		}
+	}()
+	return jobs
+})
+
+func onFitzThread(ctx context.Context, render func() (*image.RGBA, error)) (img *image.RGBA, err error) {
+	done := make(chan struct{})
+	var panicValue any
+	job := func() {
+		defer func() {
+			panicValue = recover()
+			close(done)
+		}()
+		// Cancellation and a ready worker can win the select simultaneously.
+		if err = ctx.Err(); err == nil {
+			img, err = render()
+		}
+	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case fitzWorker() <- job:
+		// Once accepted, wait for document cleanup even on cancellation.
+		<-done
+	}
+	if panicValue != nil {
+		panic(panicValue)
+	}
+	return img, err
+}
+
 // RasterizeImage implements ImageRasterizer, returning an 8-bit grayscale
 // image of page 0 scaled to width without encoding a PNG to disk.
 func (f *FitzRasterizer) RasterizeImage(ctx context.Context, pdfPath string, width int) (*image.Gray, error) {
-	// Each rasterization transiently allocates ~150-200MB (full-page RGBA +
-	// grayscale clone). Go returns freed heap to the OS lazily, so a sequence
-	// of renders ratchets RSS toward an OOM on small hosts even though renders
-	// are serialized. Force the release before the next queued render starts;
-	// at our cadence the full GC is free.
+	// Release the transient full-page Go buffers after resizing. The native
+	// allocations are released separately on the MuPDF thread.
 	defer debug.FreeOSMemory()
-	doc, err := fitz.New(pdfPath)
+	img, err := onFitzThread(ctx, func() (*image.RGBA, error) {
+		return f.renderPage(ctx, pdfPath, width)
+	})
 	if err != nil {
-		return nil, fmt.Errorf("rasterize: open pdf %s: %w", pdfPath, err)
+		return nil, fmt.Errorf("rasterize: %w", err)
 	}
-	defer func() { _ = doc.Close() }()
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("rasterize: %w", err)
+	}
 
+	// ImageDPI copied the pixels into Go memory, so conversion and resizing
+	// need neither the document nor the pinned thread.
+	gray := imgops.ToGray(img)
+	img = nil //nolint:ineffassign,wastedassign // release the raster before the resize allocates
+	return imgops.Resize(gray, width, 0), nil
+}
+
+func (f *FitzRasterizer) renderPage(ctx context.Context, pdfPath string, width int) (*image.RGBA, error) {
+	defer trimCHeap()
+	doc, err := fitz.New(pdfPath)
+	if doc != nil { // New can return an open document alongside ErrNeedsPassword.
+		defer func() { _ = doc.Close() }()
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open pdf %s: %w", pdfPath, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if doc.NumPage() == 0 {
-		return nil, fmt.Errorf("rasterize: pdf %s has no pages", pdfPath)
+		return nil, fmt.Errorf("pdf %s has no pages", pdfPath)
 	}
 
 	dpi := f.DPI
 	if dpi <= 0 {
 		dpi = deriveDPI(doc, width)
 	}
-
-	// The stages below each allocate a full-page image; give a canceled caller
-	// its answer between them instead of burning CPU on a render nobody wants.
 	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("rasterize: %w", err)
+		return nil, err
 	}
 	img, err := doc.ImageDPI(0, dpi)
 	if err != nil {
-		return nil, fmt.Errorf("rasterize: render page 0: %w", err)
+		return nil, fmt.Errorf("render page 0: %w", err)
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("rasterize: %w", err)
-	}
-
-	// Grayscale into an 8-bit buffer (a quarter of RGBA — the raster is the
-	// largest allocation in the process), then downscale directly in 8-bit
-	// grayscale.
-	gray := imgops.ToGray(img)
-	img = nil //nolint:ineffassign,wastedassign // release the raster before the resize allocates
-	return imgops.Resize(gray, width, 0), nil
+	return img, nil
 }
 
 // Rasterize implements Rasterizer.

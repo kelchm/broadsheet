@@ -3,11 +3,14 @@ package rasterize
 import (
 	"bytes"
 	"context"
+	"errors"
 	"image"
 	_ "image/png"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/gen2brain/go-fitz"
 )
@@ -15,9 +18,8 @@ import (
 const fixture = "testdata/one-page.pdf"
 
 // TestRasterize_FixturePDF exercises the real MuPDF path end to end: open,
-// bounds-derived DPI, render, grayscale, resize, atomic write. This is the one
-// test that executes the natively-linked library in CI (it has broken before —
-// see the glibc>=2.38 fix in git history), so keep it hermetic and fast.
+// bounds-derived DPI, render, grayscale, resize, atomic write. Keep the native library
+// check hermetic and fast (see the glibc>=2.38 fix in git history).
 func TestRasterize_FixturePDF(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "out.png")
 	const width = 400
@@ -74,6 +76,110 @@ func TestRasterize_CanceledContextStopsEarly(t *testing.T) {
 	}
 	if _, err := os.Stat(out); !os.IsNotExist(err) {
 		t.Error("no output should be written on cancellation")
+	}
+}
+
+func TestRasterizeImageConcurrent(t *testing.T) {
+	const width, callers = 160, 8
+	// Hold the shared worker until every instance has tried to enqueue.
+	release := make(chan struct{})
+	fitzWorker() <- func() { <-release }
+	waiting := make(chan struct{}, callers)
+	var wg sync.WaitGroup
+	for range callers {
+		wg.Go(func() {
+			ctx := &queueContext{Context: t.Context(), waiting: waiting}
+			img, err := NewFitz().RasterizeImage(ctx, fixture, width)
+			select {
+			case <-release:
+			default:
+				t.Error("render bypassed the busy worker")
+			}
+			if err != nil {
+				t.Errorf("RasterizeImage: %v", err)
+				return
+			}
+			if img.Bounds().Dx() != width || img.Bounds().Dy() < 200 ||
+				img.GrayAt(width/2, 10).Y > 64 || img.GrayAt(width/2, 100).Y < 192 {
+				t.Errorf("unexpected grayscale fixture render: %v", img.Bounds())
+			}
+		})
+	}
+	timeout := time.After(2 * time.Second)
+	for range callers {
+		select {
+		case <-waiting:
+		case <-timeout:
+			close(release)
+			wg.Wait()
+			t.Fatal("renders did not reach the worker queue")
+		}
+	}
+	close(release)
+	wg.Wait()
+}
+
+// queueContext signals when a caller evaluates the enqueue select.
+type queueContext struct {
+	context.Context
+	waiting chan struct{}
+	once    sync.Once
+}
+
+func (c *queueContext) Done() <-chan struct{} {
+	c.once.Do(func() { c.waiting <- struct{}{} })
+	return c.Context.Done()
+}
+
+func TestFitzWorkerCancelWhileQueued(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	fitzWorker() <- func() { <-release }
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	queued := &queueContext{Context: ctx, waiting: make(chan struct{}, 1)}
+	result := make(chan error, 1)
+	go func() {
+		_, err := onFitzThread(queued, func() (*image.RGBA, error) {
+			t.Error("canceled job ran")
+			return nil, nil
+		})
+		result <- err
+	}()
+	select {
+	case <-queued.waiting:
+	case <-time.After(2 * time.Second):
+		t.Fatal("caller did not reach the worker queue")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("queued render: got %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled job waited for the running job")
+	}
+}
+
+func TestFitzWorkerPanic(t *testing.T) {
+	sentinel := errors.New("render panic")
+	func() {
+		defer func() {
+			if got := recover(); got != sentinel {
+				t.Fatalf("recovered %v, want original panic", got)
+			}
+		}()
+		_, _ = onFitzThread(t.Context(), func() (*image.RGBA, error) {
+			panic(sentinel)
+		})
+	}()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if _, err := NewFitz().RasterizeImage(ctx, fixture, 160); err != nil {
+		t.Fatalf("render after panic: %v", err)
 	}
 }
 
