@@ -271,6 +271,7 @@ func newRouter(p *broadsheet.Engine, logger *slog.Logger, adminToken string) htt
 		ui.Get("/papers", handleUIPapers(p))
 		ui.Get("/builder", handleUIBuilder(p))
 		ui.Get("/archive", handleUIArchive(p))
+		ui.Get("/fragments/archive", handleUIArchiveFragment(p))
 		ui.Get("/fragments/health", handleUIHealthFragment(p))
 		ui.Group(func(mut chi.Router) {
 			mut.Use(uiAuth(adminToken))
@@ -297,7 +298,10 @@ func newRouter(p *broadsheet.Engine, logger *slog.Logger, adminToken string) htt
 	r.Get("/healthz", handleReadiness(p))
 	r.Get("/sources", handleSources(p))
 	r.Get("/paper/{id}.png", handlePaper(p))
+	r.Get("/paper/{id}.thumb.jpg", handlePaperThumb(p))
 	r.Get("/paper/{id}/{date}.png", handleEdition(p))
+	r.Get("/paper/{id}/{date}.pdf", handleEditionPDF(p))
+	r.Get("/paper/{id}/{date}.thumb.jpg", handleEditionThumb(p))
 
 	// Deprecated: the advance-on-GET rotation. Each fetch mutates a per-device
 	// cursor, which breaks HTTP caching and makes previews perturb displays.

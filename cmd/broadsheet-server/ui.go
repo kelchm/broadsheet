@@ -16,13 +16,15 @@ import (
 	"html/template"
 	"io/fs"
 	"net/http"
-	"sort"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 
 	"github.com/kelchm/broadsheet/internal/buildinfo"
+	"github.com/kelchm/broadsheet/internal/source"
 	"github.com/kelchm/broadsheet/pkg/broadsheet"
 )
 
@@ -146,6 +148,7 @@ func plantAdminCookie(token string) func(http.Handler) http.Handler {
 type paperRow struct {
 	ID, Name, Location string
 	Search             string
+	ThumbURL           string
 	Enabled            bool
 	LastPoll           string
 	LastEdition        string
@@ -192,6 +195,11 @@ func paperRows(p *broadsheet.Engine, onlyID string) ([]paperRow, error) {
 		}
 		if h.LastFetchOK != nil {
 			row.LastEdition = ago(h.LastFetchOK)
+		}
+		if c.Enabled {
+			if date, ready := p.LatestThumbnailReady(c.ID); ready {
+				row.ThumbURL = fmt.Sprintf("/paper/%s/%s.thumb.jpg", c.ID, date.UTC().Format("20060102"))
+			}
 		}
 		if h.LastError != "" {
 			row.Err = "error"
@@ -334,87 +342,236 @@ func handleUIRefresh(p *broadsheet.Engine) http.HandlerFunc {
 	}
 }
 
-// archiveCell is one (paper, day) cell in the archive grid.
-type archiveCell struct {
-	ID   string
-	Date string
-	Has  bool
+// archiveCardVM is one edition card in the vertical archive browser.
+type archiveCardVM struct {
+	SourceID   string
+	SourceName string
+	Date       string // YYYYMMDD
+	DateLabel  string // Mon, Jan 2, 2006
+	ShortDate  string // Jan 2, 2006
+	IsPDF      bool
+	OpenURL    string // raw PDF for PDF editions, full PNG for image editions
+	PNGURL     string // cropped rendered PNG
+	ThumbURL   string // static 320px grayscale JPEG thumbnail
+	HasThumb   bool
 }
 
-type archiveRow struct {
-	ID, Name string
-	Cells    []archiveCell
+type archiveDayVM struct {
+	Date         string
+	Heading      string
+	Count        int
+	Expected     int
+	Cards        []archiveCardVM
+	MissingNames []string
 }
 
-type archiveColumn struct {
-	Label string
+type archiveSourceVM struct {
+	ID       string
+	Name     string
+	Count    int
+	Selected bool
 }
 
-// handleUIArchive renders the sources x days grid over everything archived.
-// Gaps are visible on purpose — "no edition that day" is information (holiday
-// skips, fetch failures) the health page can't show historically.
+type archiveChunkVM struct {
+	SingleSource bool
+	Source       string
+	Days         []archiveDayVM
+	Cards        []archiveCardVM
+	HasMore      bool
+	NextURL      string
+	FallbackURL  string
+}
+
+type archivePageVM struct {
+	Chunk         archiveChunkVM
+	Sources       []archiveSourceVM
+	SelectedID    string
+	SelectedName  string
+	JumpDate      string // YYYY-MM-DD for <input type="date">
+	Filtered      bool
+	TotalEditions int
+	TotalDays     int
+	DateSpan      string
+}
+
+func parseArchiveDateParam(raw string) (time.Time, error) {
+	raw = strings.TrimSpace(raw)
+	if len(raw) == 8 {
+		if t, err := time.Parse("20060102", raw); err == nil {
+			return t.UTC(), nil
+		}
+	}
+	if t, err := time.Parse("2006-01-02", raw); err == nil {
+		return t.UTC(), nil
+	}
+	return time.Time{}, fmt.Errorf("invalid date %q (want YYYY-MM-DD or YYYYMMDD)", raw)
+}
+
+func parseArchiveRequest(r *http.Request) (broadsheet.ArchivePageRequest, string, error) {
+	q := r.URL.Query()
+	srcID := strings.TrimSpace(q.Get("source"))
+	if srcID != "" && !source.ValidID(srcID) {
+		return broadsheet.ArchivePageRequest{}, "", fmt.Errorf("invalid source %q", srcID)
+	}
+	req := broadsheet.ArchivePageRequest{
+		SourceID: srcID,
+	}
+	var jumpDate string
+	if rawDate := strings.TrimSpace(q.Get("date")); rawDate != "" {
+		t, err := parseArchiveDateParam(rawDate)
+		if err != nil {
+			return req, "", err
+		}
+		req.Before = t
+		req.Inclusive = true
+		jumpDate = t.Format("2006-01-02")
+	} else if rawBefore := strings.TrimSpace(q.Get("before")); rawBefore != "" {
+		t, err := parseArchiveDateParam(rawBefore)
+		if err != nil {
+			return req, "", err
+		}
+		req.Before = t
+		req.Inclusive = false
+	}
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		n, err := strconv.Atoi(rawLimit)
+		if err != nil || n <= 0 {
+			return req, "", fmt.Errorf("invalid limit %q (want positive integer)", rawLimit)
+		}
+		req.Limit = n
+	}
+	return req, jumpDate, nil
+}
+
+func buildArchiveChunk(page broadsheet.ArchivePage, req broadsheet.ArchivePageRequest) archiveChunkVM {
+	chunk := archiveChunkVM{
+		SingleSource: req.SourceID != "",
+		Source:       req.SourceID,
+		HasMore:      page.HasMore,
+	}
+	if page.HasMore {
+		q := url.Values{}
+		q.Set("before", page.NextBefore.UTC().Format("20060102"))
+		if req.SourceID != "" {
+			q.Set("source", req.SourceID)
+		}
+		if req.Limit > 0 {
+			q.Set("limit", strconv.Itoa(req.Limit))
+		}
+		enc := q.Encode()
+		chunk.NextURL = "/admin/fragments/archive?" + enc
+		chunk.FallbackURL = "/admin/archive?" + enc
+	}
+
+	for _, day := range page.Days {
+		dayStr := day.Date.UTC().Format("20060102")
+		cards := make([]archiveCardVM, 0, len(day.Editions))
+		for _, ed := range day.Editions {
+			isPDF := ed.Media == source.MediaPDF
+			pngURL := fmt.Sprintf("/paper/%s/%s.png", ed.SourceID, dayStr)
+			openURL := pngURL
+			if isPDF {
+				openURL = fmt.Sprintf("/paper/%s/%s.pdf", ed.SourceID, dayStr)
+			}
+			cards = append(cards, archiveCardVM{
+				SourceID:   ed.SourceID,
+				SourceName: ed.SourceName,
+				Date:       dayStr,
+				DateLabel:  day.Date.UTC().Format("Mon, Jan 2, 2006"),
+				ShortDate:  day.Date.UTC().Format("Jan 2, 2006"),
+				IsPDF:      isPDF,
+				OpenURL:    openURL,
+				PNGURL:     pngURL,
+				ThumbURL:   fmt.Sprintf("/paper/%s/%s.thumb.jpg", ed.SourceID, dayStr),
+				HasThumb:   ed.HasThumb,
+			})
+		}
+		if chunk.SingleSource {
+			chunk.Cards = append(chunk.Cards, cards...)
+			continue
+		}
+		missing := make([]string, 0, len(day.Missing))
+		for _, m := range day.Missing {
+			missing = append(missing, m.Name)
+		}
+		chunk.Days = append(chunk.Days, archiveDayVM{
+			Date:         dayStr,
+			Heading:      day.Date.UTC().Format("Mon, Jan 2, 2006"),
+			Count:        len(cards),
+			Expected:     len(cards) + len(missing),
+			Cards:        cards,
+			MissingNames: missing,
+		})
+	}
+	return chunk
+}
+
+// handleUIArchive renders the date-descending infinite-scroll archive browser.
+// Supports ?source=<id> filtering, ?date=YYYY-MM-DD jumping, and ?before=YYYYMMDD
+// pagination (including no-JS fallback).
 func handleUIArchive(p *broadsheet.Engine) http.HandlerFunc {
-	return func(w http.ResponseWriter, _ *http.Request) {
-		idx := p.ArchiveIndex()
-
-		// Columns: the union of archived dates, newest first, capped to keep
-		// the horizontal grid readable until paginated scrolling lands.
-		const maxColumns = 21
-		seen := map[string]bool{}
-		var dates []string
-		for _, ds := range idx {
-			for _, d := range ds {
-				k := d.UTC().Format("20060102")
-				if !seen[k] {
-					seen[k] = true
-					dates = append(dates, k)
-				}
-			}
+	return func(w http.ResponseWriter, r *http.Request) {
+		req, jumpDate, err := parseArchiveRequest(r)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
 		}
-		sort.Sort(sort.Reverse(sort.StringSlice(dates)))
-		if len(dates) > maxColumns {
-			dates = dates[:maxColumns]
-		}
+		page := p.ArchivePage(req)
+		chunk := buildArchiveChunk(page, req)
 
-		names := map[string]string{}
-		if cat, err := p.Catalog(); err == nil {
-			for _, c := range cat {
-				names[c.ID] = c.Name
+		sources := make([]archiveSourceVM, 0, len(page.Sources))
+		selectedName := ""
+		for _, s := range page.Sources {
+			sel := s.ID == req.SourceID
+			if sel {
+				selectedName = s.Name
 			}
+			sources = append(sources, archiveSourceVM{
+				ID:       s.ID,
+				Name:     s.Name,
+				Count:    s.Count,
+				Selected: sel,
+			})
 		}
 
-		rows := make([]archiveRow, 0, len(idx))
-		for id, ds := range idx {
-			have := map[string]bool{}
-			for _, d := range ds {
-				have[d.UTC().Format("20060102")] = true
-			}
-			// Prefer the live catalog name; for a paper dropped from the catalog,
-			// fall back to the name its archive was collected under; only then the
-			// bare id.
-			name := names[id]
-			if name == "" {
-				name = p.ArchiveName(id)
-			}
-			if name == "" {
-				name = id
-			}
-			row := archiveRow{ID: id, Name: name}
-			for _, col := range dates {
-				row.Cells = append(row.Cells, archiveCell{ID: id, Date: col, Has: have[col]})
-			}
-			rows = append(rows, row)
-		}
-		sort.Slice(rows, func(i, j int) bool { return rows[i].Name < rows[j].Name })
-
-		cols := make([]archiveColumn, 0, len(dates))
-		for _, d := range dates {
-			if t, err := time.Parse("20060102", d); err == nil {
-				cols = append(cols, archiveColumn{Label: t.Format("Jan 2")})
+		var span string
+		if !page.Earliest.IsZero() && !page.Latest.IsZero() {
+			if page.Earliest.Equal(page.Latest) {
+				span = page.Latest.UTC().Format("Jan 2, 2006")
 			} else {
-				cols = append(cols, archiveColumn{Label: d})
+				span = page.Earliest.UTC().Format("Jan 2, 2006") + " – " + page.Latest.UTC().Format("Jan 2, 2006")
 			}
 		}
-		renderUI(w, "page_archive", map[string]any{"Rows": rows, "Columns": cols})
+
+		renderUI(w, "page_archive", archivePageVM{
+			Chunk:         chunk,
+			Sources:       sources,
+			SelectedID:    req.SourceID,
+			SelectedName:  selectedName,
+			JumpDate:      jumpDate,
+			Filtered:      req.SourceID != "" || !req.Before.IsZero(),
+			TotalEditions: page.TotalEditions,
+			TotalDays:     page.TotalDays,
+			DateSpan:      span,
+		})
+	}
+}
+
+// handleUIArchiveFragment serves the next chunk of days/cards for htmx
+// infinite scroll on /admin/archive.
+func handleUIArchiveFragment(p *broadsheet.Engine) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		req, _, err := parseArchiveRequest(r)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		page := p.ArchivePage(req)
+		chunk := buildArchiveChunk(page, req)
+		if chunk.SingleSource {
+			renderUI(w, "archive_chunk_single", chunk)
+			return
+		}
+		renderUI(w, "archive_chunk_days", chunk)
 	}
 }

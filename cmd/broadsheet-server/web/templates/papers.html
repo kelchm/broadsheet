@@ -27,7 +27,7 @@
 
 {{define "paper_row"}}
 <tr id="row-{{.ID}}" data-search="{{.Search}}"{{if .Enabled}} class="enabled"{{end}}>
-  <td class="thumb">{{if .Enabled}}<img loading="lazy" src="/paper/{{.ID}}.png?w=72" alt="" onerror="this.hidden=true">{{end}}</td>
+  <td class="thumb">{{if .ThumbURL}}<img loading="lazy" src="{{.ThumbURL}}" alt="" onerror="this.hidden=true">{{end}}</td>
   <td><strong>{{.Name}}</strong><br><small class="muted">{{.Location}} · {{.ID}}</small></td>
   <td>
     {{- if .Enabled}}

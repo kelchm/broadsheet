@@ -305,6 +305,12 @@ func EncodePNG(w io.Writer, img image.Image) error {
 	return png.Encode(w, img)
 }
 
+// EncodeJPEG writes img to w in JPEG format at the given quality (1-100).
+// Converting to *image.Gray keeps the output single-channel grayscale.
+func EncodeJPEG(w io.Writer, img image.Image, quality int) error {
+	return jpeg.Encode(w, ToGray(img), &jpeg.Options{Quality: quality})
+}
+
 // SavePNG writes img to path as a PNG file.
 func SavePNG(img image.Image, path string) error {
 	f, err := os.Create(path) //nolint:gosec // G304: internal cache or test fixture path

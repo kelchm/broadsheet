@@ -7,6 +7,7 @@ package render
 import (
 	"context"
 	"fmt"
+	"image"
 	"os"
 	"path/filepath"
 
@@ -38,6 +39,41 @@ func (r *Renderer) Render(ctx context.Context, srcPath string, media source.Medi
 		return renderImage(srcPath, dstPath, width)
 	default:
 		return fmt.Errorf("render: unsupported media %q", media)
+	}
+}
+
+// RenderImage produces a master-width 8-bit grayscale image in memory without
+// persisting a master PNG to the render cache. When the underlying Rasterizer
+// implements rasterize.ImageRasterizer, PDFs bypass PNG encoding completely.
+func (r *Renderer) RenderImage(ctx context.Context, srcPath string, media source.MediaType, width int) (*image.Gray, error) {
+	switch media {
+	case source.MediaPDF:
+		if ir, ok := r.Rasterizer.(rasterize.ImageRasterizer); ok {
+			return ir.RasterizeImage(ctx, srcPath, width)
+		}
+		tmp, err := os.CreateTemp("", "broadsheet-render-*.png")
+		if err != nil {
+			return nil, fmt.Errorf("render: tmp file: %w", err)
+		}
+		tmpPath := tmp.Name()
+		_ = tmp.Close()
+		defer func() { _ = os.Remove(tmpPath) }()
+		if err := r.Rasterizer.Rasterize(ctx, srcPath, tmpPath, width); err != nil {
+			return nil, err
+		}
+		img, err := imgops.Open(tmpPath)
+		if err != nil {
+			return nil, fmt.Errorf("render: open rasterized %s: %w", tmpPath, err)
+		}
+		return imgops.ToGray(img), nil
+	case source.MediaImage:
+		img, err := imgops.Open(srcPath)
+		if err != nil {
+			return nil, fmt.Errorf("render: open image %s: %w", srcPath, err)
+		}
+		return imgops.Resize(img, width, 0), nil
+	default:
+		return nil, fmt.Errorf("render: unsupported media %q", media)
 	}
 }
 

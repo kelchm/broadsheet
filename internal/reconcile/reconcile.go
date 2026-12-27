@@ -60,6 +60,10 @@ type Reconciler struct {
 	// and trim the disposable render cache to its byte budget.
 	PruneCacheFn func(ctx context.Context, now time.Time) (int, error)
 
+	// OnArchived, when set, is called right after an edition is stored in the
+	// archive (e.g. to enqueue background thumbnail generation).
+	OnArchived func(entry archive.Entry)
+
 	Interval time.Duration
 	Logger   *slog.Logger
 
@@ -166,13 +170,17 @@ func (r *Reconciler) ReconcileSource(ctx context.Context, src source.Source, now
 	var putErr error
 	failed := map[string]bool{} // Version tokens of editions that failed to store
 	for _, ed := range editions {
-		if _, err := r.Archive.Put(src.ID, ed); err != nil {
+		entry, err := r.Archive.Put(src.ID, ed)
+		if err != nil {
 			log.Warn("archive put failed", "source", src.ID, "err", err)
 			putErr = err
 			if ed.Version != "" {
 				failed[ed.Version] = true
 			}
 			continue
+		}
+		if r.OnArchived != nil {
+			r.OnArchived(entry)
 		}
 		stored++
 	}

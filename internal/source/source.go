@@ -8,10 +8,51 @@ package source
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"time"
 )
+
+// MaxIDLength is the maximum length of a valid source ID.
+const MaxIDLength = 64
+
+// ValidID reports whether id conforms to Broadsheet's source ID grammar:
+// lowercase ASCII alphanumeric segments separated by single hyphens
+// (^[a-z0-9]+(?:-[a-z0-9]+)*$), at most MaxIDLength bytes long.
+//
+// Enforcing this grammar across catalog loading, archive enumeration, and HTTP
+// lookups prevents path traversal, case-insensitive filesystem ambiguity,
+// header injection, and junk directories from masquerading as papers.
+func ValidID(id string) bool {
+	if len(id) == 0 || len(id) > MaxIDLength {
+		return false
+	}
+	prevHyphen := true // disallow leading hyphen
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		switch {
+		case (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'):
+			prevHyphen = false
+		case c == '-':
+			if prevHyphen {
+				return false
+			}
+			prevHyphen = true
+		default:
+			return false
+		}
+	}
+	return !prevHyphen // disallow trailing hyphen
+}
+
+// ValidateID returns a descriptive error if id is not a valid source ID.
+func ValidateID(id string) error {
+	if !ValidID(id) {
+		return fmt.Errorf("invalid source id %q (want lowercase [a-z0-9] segments separated by single hyphens, 1..%d chars)", id, MaxIDLength)
+	}
+	return nil
+}
 
 // Source is a paper broadsheet serves.
 type Source struct {

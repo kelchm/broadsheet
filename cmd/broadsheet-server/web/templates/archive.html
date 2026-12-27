@@ -1,29 +1,136 @@
 {{define "page_archive"}}{{template "top" .}}
-<h1>Archive</h1>
-<p class="muted">Everything the reconciler holds, per paper and day — including papers since disabled. Click a page to view it full size.</p>
-{{if .Rows}}
-<div class="archive-scroll">
-<table class="archive">
-  <thead><tr><th>Paper</th>{{range .Columns}}<th>{{.Label}}</th>{{end}}</tr></thead>
-  <tbody>
-  {{range .Rows}}
-    <tr>
-      <td><strong>{{.Name}}</strong><br><small class="muted">{{.ID}}</small></td>
-      {{range .Cells}}
-      <td class="cell">
-        {{- if .Has -}}
-        <a href="/paper/{{.ID}}/{{.Date}}.png" target="_blank" title="{{.Date}}"><img loading="lazy" src="/paper/{{.ID}}/{{.Date}}.png?w=64" alt="{{.Date}}"></a>
-        {{- else -}}
-        <span class="gap" title="no edition archived">·</span>
-        {{- end -}}
-      </td>
-      {{end}}
-    </tr>
-  {{end}}
-  </tbody>
-</table>
+<div class="archive-header">
+  <div>
+    <h1>Archive</h1>
+    {{if .TotalEditions}}
+    <p class="muted">
+      {{.TotalEditions}} edition{{if ne .TotalEditions 1}}s{{end}}{{if .SelectedName}} of {{.SelectedName}}{{else}} across {{len .Sources}} paper{{if ne (len .Sources) 1}}s{{end}}{{end}}{{if .DateSpan}} · {{.DateSpan}}{{end}}.
+      Click a front page to open the original PDF (or full PNG for image editions).
+    </p>
+    {{else if .Sources}}
+    <p class="muted">No editions match the selected filter.</p>
+    {{else}}
+    <p class="muted">Nothing archived yet — the reconciler fills this in as papers publish.</p>
+    {{end}}
+  </div>
 </div>
+
+{{if .Sources}}
+<form class="archive-controls" method="get" action="/admin/archive">
+  <label>
+    <span>Paper</span>
+    <select name="source">
+      <option value="">All papers ({{len .Sources}})</option>
+      {{range .Sources}}
+      <option value="{{.ID}}"{{if .Selected}} selected{{end}}>{{.Name}} ({{.Count}})</option>
+      {{end}}
+    </select>
+  </label>
+  <label>
+    <span>Jump to date</span>
+    <input type="date" name="date" value="{{.JumpDate}}">
+  </label>
+  <button type="submit">Apply</button>
+  {{if .Filtered}}<a class="reset-link" href="/admin/archive">Reset</a>{{end}}
+</form>
+
+{{if .TotalEditions}}
+{{if .Chunk.SingleSource}}
+  {{if .Chunk.Cards}}
+  <div class="archive-grid">
+    {{template "archive_chunk_single" .Chunk}}
+  </div>
+  {{else}}
+  <p class="muted">No archived editions on or before this date.</p>
+  {{end}}
 {{else}}
-<p class="muted">Nothing archived yet — the reconciler fills this in as papers publish.</p>
+  {{if .Chunk.Days}}
+  <div class="archive-feed">
+    {{template "archive_chunk_days" .Chunk}}
+  </div>
+  {{else}}
+  <p class="muted">No archived editions on or before this date.</p>
+  {{end}}
+{{end}}
+{{end}}
 {{end}}
 {{template "bottom" .}}{{end}}
+
+{{define "archive_chunk_days"}}
+{{range .Days}}
+<section class="archive-day" data-date="{{.Date}}">
+  <div class="archive-day-head">
+    <h2>{{.Heading}}</h2>
+    <span class="muted archive-day-count">{{.Count}}{{if gt .Expected .Count}} / {{.Expected}}{{end}} paper{{if ne .Count 1}}s{{end}}</span>
+  </div>
+  {{if .MissingNames}}
+  <p class="archive-missing">No edition: {{range $i, $name := .MissingNames}}{{if $i}}, {{end}}{{$name}}{{end}}</p>
+  {{end}}
+  <div class="archive-grid">
+    {{range .Cards}}{{template "archive_card_paper" .}}{{end}}
+  </div>
+</section>
+{{end}}
+{{template "archive_more" .}}
+{{end}}
+
+{{define "archive_chunk_single"}}
+{{range .Cards}}{{template "archive_card_date" .}}{{end}}
+{{template "archive_more" .}}
+{{end}}
+
+{{define "archive_card_paper"}}
+<article class="edition-card">
+  <a class="edition-thumb" href="{{.OpenURL}}" target="_blank" rel="noopener" title="{{.SourceName}} — {{.DateLabel}}">
+    {{- if .HasThumb -}}
+    <img loading="lazy" src="{{.ThumbURL}}" alt="{{.SourceName}} ({{.ShortDate}})" onerror="this.hidden=true;this.nextElementSibling.hidden=false">
+    <div class="edition-placeholder" hidden><span class="ph-title">{{.SourceName}}</span><span class="ph-badge">{{if .IsPDF}}PDF{{else}}PNG{{end}}</span></div>
+    {{- else -}}
+    <div class="edition-placeholder"><span class="ph-title">{{.SourceName}}</span><span class="ph-badge">{{if .IsPDF}}PDF{{else}}PNG{{end}}</span></div>
+    {{- end -}}
+  </a>
+  <div class="edition-meta">
+    <span class="edition-title" title="{{.SourceName}}">{{.SourceName}}</span>
+    <span class="edition-links">
+      {{- if .IsPDF -}}
+      <a href="{{.OpenURL}}" target="_blank" rel="noopener">PDF</a>
+      <a href="{{.PNGURL}}" target="_blank" rel="noopener">PNG</a>
+      {{- else -}}
+      <a href="{{.PNGURL}}" target="_blank" rel="noopener">PNG</a>
+      {{- end -}}
+    </span>
+  </div>
+</article>
+{{end}}
+
+{{define "archive_card_date"}}
+<article class="edition-card">
+  <a class="edition-thumb" href="{{.OpenURL}}" target="_blank" rel="noopener" title="{{.SourceName}} — {{.DateLabel}}">
+    {{- if .HasThumb -}}
+    <img loading="lazy" src="{{.ThumbURL}}" alt="{{.SourceName}} ({{.ShortDate}})" onerror="this.hidden=true;this.nextElementSibling.hidden=false">
+    <div class="edition-placeholder" hidden><span class="ph-title">{{.ShortDate}}</span><span class="ph-badge">{{if .IsPDF}}PDF{{else}}PNG{{end}}</span></div>
+    {{- else -}}
+    <div class="edition-placeholder"><span class="ph-title">{{.ShortDate}}</span><span class="ph-badge">{{if .IsPDF}}PDF{{else}}PNG{{end}}</span></div>
+    {{- end -}}
+  </a>
+  <div class="edition-meta">
+    <span class="edition-title" title="{{.DateLabel}}">{{.ShortDate}}</span>
+    <span class="edition-links">
+      {{- if .IsPDF -}}
+      <a href="{{.OpenURL}}" target="_blank" rel="noopener">PDF</a>
+      <a href="{{.PNGURL}}" target="_blank" rel="noopener">PNG</a>
+      {{- else -}}
+      <a href="{{.PNGURL}}" target="_blank" rel="noopener">PNG</a>
+      {{- end -}}
+    </span>
+  </div>
+</article>
+{{end}}
+
+{{define "archive_more"}}
+{{if .HasMore}}
+<div class="archive-more" hx-get="{{.NextURL}}" hx-trigger="revealed" hx-swap="outerHTML">
+  <a href="{{.FallbackURL}}" class="muted">Load older editions…</a>
+</div>
+{{end}}
+{{end}}

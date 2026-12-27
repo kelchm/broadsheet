@@ -559,3 +559,194 @@ func mustDay(s string) time.Time {
 	d, _ := time.Parse("2006-01-02", s)
 	return d.UTC()
 }
+
+func TestSourceIDValidationAndJunkDirsIgnored(t *testing.T) {
+	s := &Store{Root: t.TempDir()}
+
+	for _, bad := range []string{"", "../etc", "NY-NYT", "my_paper", "a..b", ".hidden", "bra^pe-jdc"} {
+		if _, err := s.Put(bad, ed("2026-06-30", "pdf")); err == nil {
+			t.Errorf("Put(%q) succeeded, want error", bad)
+		}
+		if bad != "" {
+			if err := s.SetName(bad, "Bad"); err == nil {
+				t.Errorf("SetName(%q) succeeded, want error", bad)
+			}
+		}
+		if s.Has(bad, mustDay("2026-06-30")) {
+			t.Errorf("Has(%q) = true, want false", bad)
+		}
+		if _, ok := s.Get(bad, mustDay("2026-06-30")); ok {
+			t.Errorf("Get(%q) = true, want false", bad)
+		}
+		if _, ok := s.Newest(bad); ok {
+			t.Errorf("Newest(%q) = true, want false", bad)
+		}
+	}
+
+	// Junk directories with non-SourceID names must be ignored by SourceIDs,
+	// Index, NewestAny, and Prune.
+	if _, err := s.Put("ny-nyt", ed("2026-06-30", "valid")); err != nil {
+		t.Fatal(err)
+	}
+	junkFile := filepath.Join(s.Root, "Bad_Dir", "20200101.pdf")
+	if err := os.MkdirAll(filepath.Dir(junkFile), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(junkFile, []byte("junk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ids := s.SourceIDs()
+	if len(ids) != 1 || ids[0] != "ny-nyt" {
+		t.Errorf("SourceIDs = %v, want [ny-nyt]", ids)
+	}
+	idx := s.Index()
+	if len(idx) != 1 || len(idx["ny-nyt"]) != 1 {
+		t.Errorf("Index = %v, want only ny-nyt", idx)
+	}
+	if removed, err := s.Prune(24*time.Hour, mustDay("2026-07-01")); err != nil || removed != 0 {
+		t.Errorf("Prune = (%d, %v), want (0, nil)", removed, err)
+	}
+	if _, err := os.Stat(junkFile); err != nil {
+		t.Errorf("Prune touched junk directory file: %v", err)
+	}
+}
+
+func TestUnifiedExtensionPrecedenceAndIndex(t *testing.T) {
+	s := &Store{Root: t.TempDir()}
+	dir := filepath.Join(s.Root, "ny-nyt")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	// Put both PNG and PDF on the same day, plus an uppercase JPG on another day.
+	for name, body := range map[string]string{
+		"20260628.JPG": "jpg28",
+		"20260630.png": "png30",
+		"20260630.pdf": "pdf30",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got30, ok := s.Get("ny-nyt", mustDay("2026-06-30"))
+	if !ok || got30.Media != source.MediaPDF || filepath.Base(got30.Path) != "20260630.pdf" {
+		t.Errorf("Get(20260630) = %+v (%v), want 20260630.pdf", got30, ok)
+	}
+	got28, ok := s.Get("ny-nyt", mustDay("2026-06-28"))
+	if !ok || got28.Media != source.MediaImage || filepath.Base(got28.Path) != "20260628.JPG" {
+		t.Errorf("Get(20260628) = %+v (%v), want 20260628.JPG", got28, ok)
+	}
+	newest, ok := s.Newest("ny-nyt")
+	if !ok || newest != got30 {
+		t.Errorf("Newest = %+v, want %+v (PDF preferred over PNG)", newest, got30)
+	}
+	idx := s.Index()
+	entries := idx["ny-nyt"]
+	if len(entries) != 2 || entries[0].Date != mustDay("2026-06-28") || entries[1] != got30 {
+		t.Errorf("Index[ny-nyt] = %+v, want [20260628.JPG, 20260630.pdf]", entries)
+	}
+
+	// Put invalidates cached index immediately.
+	if _, err := s.Put("ny-nyt", ed("2026-07-01", "pdf01")); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(s.Index()["ny-nyt"]); got != 3 {
+		t.Errorf("Index len after Put = %d, want 3", got)
+	}
+}
+
+func TestOpenPDF_ConfinedAndRejectsImagesAndSymlinkEscape(t *testing.T) {
+	s := &Store{Root: t.TempDir()}
+
+	if _, err := s.Put("ny-nyt", ed("2026-06-30", "%PDF-1.7-body")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put("img-only", source.Edition{
+		Date: mustDay("2026-06-30"), Media: source.MediaImage, Data: []byte("not-a-pdf"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Regular PDF opens cleanly.
+	f, fi, err := s.OpenPDF("ny-nyt", mustDay("2026-06-30"))
+	if err != nil {
+		t.Fatalf("OpenPDF(ny-nyt): %v", err)
+	}
+	_ = f.Close()
+	if fi.Size() != int64(len("%PDF-1.7-body")) {
+		t.Errorf("OpenPDF size = %d, want %d", fi.Size(), len("%PDF-1.7-body"))
+	}
+
+	// Image-only edition must return os.ErrNotExist.
+	if f, _, err := s.OpenPDF("img-only", mustDay("2026-06-30")); !os.IsNotExist(err) {
+		if f != nil {
+			_ = f.Close()
+		}
+		t.Errorf("OpenPDF(img-only) err = %v, want os.ErrNotExist", err)
+	}
+
+	// Symlink escaping archive root must be rejected by os.Root.
+	outside := filepath.Join(t.TempDir(), "secret.pdf")
+	if err := os.WriteFile(outside, []byte("secret-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	escapeDir := filepath.Join(s.Root, "escape")
+	if err := os.MkdirAll(escapeDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(escapeDir, "20260630.pdf")); err != nil {
+		t.Fatal(err)
+	}
+	if f, _, err := s.OpenPDF("escape", mustDay("2026-06-30")); !os.IsNotExist(err) {
+		if f != nil {
+			_ = f.Close()
+		}
+		t.Fatalf("OpenPDF(escape) err = %v, want os.ErrNotExist", err)
+	}
+}
+
+func TestIndex_ConsistentWithGetOnEmptyFilesAndDanglingSymlinks(t *testing.T) {
+	s := &Store{Root: t.TempDir()}
+	dir := filepath.Join(s.Root, "ny-nyt")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	// Valid PNG on June 30 alongside a 0-byte same-day PDF, plus a 0-byte newer
+	// PDF on July 1 and a dangling symlink on July 2.
+	if err := os.WriteFile(filepath.Join(dir, "20260630.png"), []byte("png30"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "20260630.pdf"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "20260701.pdf"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/nonexistent/edition.pdf", filepath.Join(dir, "20260702.pdf")); err != nil {
+		t.Fatal(err)
+	}
+
+	idx := s.Index()
+	entries := idx["ny-nyt"]
+	if len(entries) != 1 {
+		t.Fatalf("Index[ny-nyt] = %+v, want 1 usable entry (20260630.png)", entries)
+	}
+	got, ok := s.Get("ny-nyt", mustDay("2026-06-30"))
+	if !ok || entries[0] != got || got.Media != source.MediaImage {
+		t.Errorf("Index[0]=%+v vs Get=%+v (ok=%v), want matching MediaImage", entries[0], got, ok)
+	}
+	newest, ok := s.Newest("ny-nyt")
+	if !ok || newest != got {
+		t.Errorf("Newest = %+v (ok=%v), want %+v", newest, ok, got)
+	}
+
+	// External file drop (not through Put) must become visible in Index().
+	if err := os.WriteFile(filepath.Join(dir, "20260703.pdf"), []byte("%PDF-ext"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	idx2 := s.Index()
+	if len(idx2["ny-nyt"]) != 2 || idx2["ny-nyt"][1].Date != mustDay("2026-07-03") {
+		t.Errorf("external file drop not visible in Index: %+v", idx2["ny-nyt"])
+	}
+}

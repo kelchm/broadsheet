@@ -90,15 +90,18 @@ idempotent read: previews, proxies, monitors, and curl can't perturb a display.
 | `GET /rotation.png` | The rotation's current paper as a raw PNG, with `ETag` and `Cache-Control: max-age=<seconds to next slot>`. For image-pull devices. |
 | `GET /api/display` | TRMNL-compatible JSON envelope: `image_url` + `refresh_rate` (seconds until the content next changes). Point TRMNL/BYOS firmware here. |
 | `GET /paper/{id}.png` | The newest archived edition for one source. `ETag`'d pure read. |
-| `GET /paper/{id}/{date}.png` | A specific archived edition (`YYYYMMDD`). |
+| `GET /paper/{id}.thumb.jpg` | Pre-generated 320px grayscale JPEG thumbnail for a source's newest edition (non-blocking; 404 when still generating). |
+| `GET /paper/{id}/{date}.png` | A specific archived edition (`YYYYMMDD`) rendered as PNG. |
+| `GET /paper/{id}/{date}.pdf` | The raw archived PDF for a specific edition (`YYYYMMDD`), streamed directly with `Range` and `ETag` support (`?download=1` for attachment). Returns 404 for image-only editions. |
+| `GET /paper/{id}/{date}.thumb.jpg` | Pre-generated 320px cropped grayscale JPEG thumbnail for a specific edition (non-blocking). |
 | `GET /sources` | JSON: the configured sources and their health. |
-| `GET /admin` | **The admin UI** — status, the paper catalog with live enable/disable, and a device-URL builder. Server-rendered + htmx; no build step. With `BROADSHEET_ADMIN_TOKEN` set, visit `/admin?token=<token>` once to enable the mutation buttons. |
+| `GET /admin` | **The admin UI** — status, the paper catalog with live enable/disable, a date-descending infinite-scroll archive browser (`/admin/archive`), and a device-URL builder. Server-rendered + htmx; no build step. With `BROADSHEET_ADMIN_TOKEN` set, visit `/admin?token=<token>` once to enable the mutation buttons. |
 | `/api/v1/…` | The management plane: `GET /status`, `GET /sources` (full catalog + enabled flags + health), `PATCH /sources/{id}` (`{"enabled": bool}` — applies live), `POST /sources/{id}/refresh`, `GET /sources/{id}/editions`. Mutations honor `BROADSHEET_ADMIN_TOKEN` when set. |
 | `GET /health` | Liveness — 200 as long as the process is up. |
 | `GET /healthz` | Readiness — 200 once there's at least one edition archived. |
 | `GET /`, `GET /current.png` | **Deprecated** advance-on-GET rotation; use `/rotation` / `/rotation.png`. Removed before 1.0. |
 
-The image endpoints take framing params: `?w=` / `?h=` (target size), `?fit=contain\|cover`, `?margin=<pct>`. The rotation endpoints take `?sources=<ids>` (subset + order), `?interval=<dur>` (dwell per paper, default 30m), `?phase=<n>` (offset a display within the same playlist), `?slot=<n>` (pin an exact slot). Every response carries `X-Broadsheet-Source`, `-Width`, `-Height`, `-Days-Old`; rotation responses add `X-Broadsheet-Slot` and `X-Broadsheet-Next-Change`, plus `X-Broadsheet-Stale: true` if an empty source was substituted.
+The rendered PNG endpoints (`/rotation.png`, `/paper/{id}.png`, `/paper/{id}/{date}.png`) take framing params: `?w=` / `?h=` (target size), `?fit=contain\|cover`, `?margin=<pct>`. The rotation endpoints take `?sources=<ids>` (subset + order), `?interval=<dur>` (dwell per paper, default 30m), `?phase=<n>` (offset a display within the same playlist), `?slot=<n>` (pin an exact slot). Rendered PNG responses carry `X-Broadsheet-Source`, `-Width`, `-Height`, `-Days-Old`; rotation responses add `X-Broadsheet-Slot` and `X-Broadsheet-Next-Change`, plus `X-Broadsheet-Stale: true` if an empty source was substituted. Static thumbnail (`.thumb.jpg`) and raw PDF (`.pdf`) endpoints carry `X-Broadsheet-Source` and `ETag` without framing parameters.
 
 ## Displays
 
@@ -147,7 +150,7 @@ Everything's an env var:
 | Var | Default | What it does |
 |---|---|---|
 | `BROADSHEET_PORT` | `8080` | HTTP port |
-| `BROADSHEET_DATA_DIR` | `./data` | Holds `archive/` (durable PDFs), `broadsheet.db`, and default `cache/` |
+| `BROADSHEET_DATA_DIR` | `./data` | Holds `archive/` (durable PDFs), `thumbs/` (background-generated 320px JPEG thumbnails), `broadsheet.db`, and default `cache/` |
 | `BROADSHEET_CACHE_DIR` | `<BROADSHEET_DATA_DIR>/cache` | Dedicated directory for disposable PNG renders (do not share with unrelated files); point at an `emptyDir` or unbacked volume to keep renders off backed-up storage |
 | `BROADSHEET_CACHE_MAX_SIZE` | `512Mi` | Soft byte budget for cached master PNGs (LRU eviction after writes and on reconcile; e.g. `256Mi`, `1Gi`, minimum `16Mi`) |
 | `BROADSHEET_WIDTH` | `1600` | Master width — what we cache at. `?w=` resizes down from here. |

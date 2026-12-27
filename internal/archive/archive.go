@@ -41,10 +41,40 @@ type sourceMeta struct {
 // Store is an on-disk archive rooted at a directory. Layout:
 //
 //	<Root>/<sourceID>/<YYYYMMDD>.<ext>
+//
+// Directory listings are cached in memory by filename (no per-file lstat) and
+// invalidated on writes/prunes or when a directory's mtime changes.
 type Store struct {
 	Root string
 
 	mu sync.Mutex // serializes Put read-preserve-replace and Prune
+
+	idxMu       sync.Mutex
+	idxRootSet  bool
+	idxRootMT   time.Time
+	idxRootScan time.Time
+	idxSources  []string
+	idxBySource map[string]*sourceDirCache
+}
+
+// racyCleanWindow guards directory-mtime cache reuse against coarse filesystem
+// timer ticks (e.g. FAT/exFAT/SMB/NFSv3 with 1-2s granularity): if a directory
+// was modified within this window of the scan timestamp, the next read re-scans
+// instead of trusting mtime equality alone.
+const racyCleanWindow = 3 * time.Second
+
+type rawArchiveFile struct {
+	name  string
+	date  time.Time
+	media source.MediaType
+	rank  int
+}
+
+type sourceDirCache struct {
+	dirMT   time.Time
+	scanAt  time.Time
+	raw     []rawArchiveFile // sorted ascending by (date, rank, name)
+	entries []Entry          // deduplicated canonical entry per date, oldest first
 }
 
 // Entry is one archived edition on disk.
@@ -71,16 +101,248 @@ func mediaFromExt(e string) source.MediaType {
 	}
 }
 
+// extRank assigns a canonical preference order to recognized archived edition
+// extensions so Get, Has, List, Newest, and Index all choose the same edition
+// when multiple extensions exist for a date (preferring the original PDF over
+// raster images). Returns 0 for unrecognized extensions.
+func extRank(e string) int {
+	switch strings.ToLower(e) {
+	case ".pdf":
+		return 4
+	case ".png":
+		return 3
+	case ".jpg":
+		return 2
+	case ".jpeg":
+		return 1
+	default:
+		return 0
+	}
+}
+
 // isArchiveExt reports whether e is a recognized archived edition extension.
 // Requiring a known extension keeps listing, lookup, and finite pruning from
 // treating unrelated date-prefixed files (e.g. 20200101.txt) as editions.
 func isArchiveExt(e string) bool {
-	switch strings.ToLower(e) {
-	case ".pdf", ".png", ".jpg", ".jpeg":
-		return true
-	default:
-		return false
+	return extRank(e) > 0
+}
+
+func (s *Store) invalidateSource(sourceID string) {
+	s.idxMu.Lock()
+	s.idxRootSet = false
+	if s.idxBySource != nil {
+		delete(s.idxBySource, sourceID)
 	}
+	s.idxMu.Unlock()
+}
+
+func (s *Store) invalidateAll() {
+	s.idxMu.Lock()
+	s.idxRootSet = false
+	s.idxSources = nil
+	s.idxBySource = nil
+	s.idxMu.Unlock()
+}
+
+func dirCacheFresh(curMT, cachedMT, scanAt time.Time) bool {
+	return curMT.Equal(cachedMT) && scanAt.Sub(cachedMT) > racyCleanWindow
+}
+
+// cachedSourceIDsChecked returns sorted valid source directory names under
+// s.Root, returning any non-ENOENT filesystem error so callers (such as
+// thumbnail pruning) can distinguish a missing root from a transient I/O error.
+func (s *Store) cachedSourceIDsChecked() ([]string, error) {
+	fi, err := os.Stat(s.Root)
+	if err != nil {
+		if os.IsNotExist(err) {
+			s.invalidateAll()
+			return nil, nil
+		}
+		return nil, err
+	}
+	rootMT := fi.ModTime()
+
+	s.idxMu.Lock()
+	if s.idxRootSet && dirCacheFresh(rootMT, s.idxRootMT, s.idxRootScan) {
+		out := make([]string, len(s.idxSources))
+		copy(out, s.idxSources)
+		s.idxMu.Unlock()
+		return out, nil
+	}
+	s.idxMu.Unlock()
+
+	scanAt := time.Now()
+	dirs, err := os.ReadDir(s.Root)
+	if err != nil {
+		if os.IsNotExist(err) {
+			s.invalidateAll()
+			return nil, nil
+		}
+		return nil, err
+	}
+	var ids []string
+	present := make(map[string]struct{}, len(dirs))
+	for _, d := range dirs {
+		if !d.IsDir() || !source.ValidID(d.Name()) {
+			continue
+		}
+		ids = append(ids, d.Name())
+		present[d.Name()] = struct{}{}
+	}
+	sort.Strings(ids)
+
+	s.idxMu.Lock()
+	s.idxRootSet = true
+	s.idxRootMT = rootMT
+	s.idxRootScan = scanAt
+	s.idxSources = ids
+	// Drop cached entries for removed source directories.
+	for id := range s.idxBySource {
+		if _, ok := present[id]; !ok {
+			delete(s.idxBySource, id)
+		}
+	}
+	out := make([]string, len(ids))
+	copy(out, ids)
+	s.idxMu.Unlock()
+	return out, nil
+}
+
+func (s *Store) cachedSourceIDs() []string {
+	ids, _ := s.cachedSourceIDsChecked()
+	return ids
+}
+
+func (s *Store) cachedSourceDirChecked(sourceID string) (*sourceDirCache, error) {
+	if !source.ValidID(sourceID) {
+		return nil, nil
+	}
+	dir := filepath.Join(s.Root, sourceID)
+	fi, err := os.Stat(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			s.idxMu.Lock()
+			if s.idxBySource != nil {
+				delete(s.idxBySource, sourceID)
+			}
+			s.idxMu.Unlock()
+			return nil, nil
+		}
+		return nil, err
+	}
+	if !fi.IsDir() {
+		return nil, nil
+	}
+	dirMT := fi.ModTime()
+
+	s.idxMu.Lock()
+	if c := s.idxBySource[sourceID]; c != nil && dirCacheFresh(dirMT, c.dirMT, c.scanAt) {
+		s.idxMu.Unlock()
+		return c, nil
+	}
+	s.idxMu.Unlock()
+
+	scanAt := time.Now()
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var raw []rawArchiveFile
+	for _, f := range files {
+		if f.IsDir() {
+			continue
+		}
+		name := f.Name()
+		e := filepath.Ext(name)
+		rank := extRank(e)
+		if rank == 0 {
+			continue
+		}
+		stem := strings.TrimSuffix(name, e)
+		if len(stem) != len(dateLayout) {
+			continue
+		}
+		day, err := time.Parse(dateLayout, stem)
+		if err != nil {
+			continue
+		}
+		raw = append(raw, rawArchiveFile{
+			name:  name,
+			date:  day.UTC(),
+			media: mediaFromExt(e),
+			rank:  rank,
+		})
+	}
+	// Order by (date ASC, rank ASC, name ASC) so the highest-priority edition
+	// for each date (.pdf over .png/.jpg/.jpeg, lowercase over uppercase) is
+	// always the last entry for that date.
+	sort.Slice(raw, func(i, j int) bool {
+		if !raw[i].date.Equal(raw[j].date) {
+			return raw[i].date.Before(raw[j].date)
+		}
+		if raw[i].rank != raw[j].rank {
+			return raw[i].rank < raw[j].rank
+		}
+		return raw[i].name < raw[j].name
+	})
+
+	// Build deduplicated canonical entries per date, selecting the highest-rank
+	// usable (non-empty regular) file on each date so Index agrees with Get,
+	// List, and Newest even when zero-byte files, dangling symlinks, or non-
+	// regular files exist alongside valid editions. Non-ENOENT stat errors
+	// (e.g. EACCES on a directory lacking execute permission) abort the scan so
+	// callers like thumbnail pruning never mistake an unreadable source for
+	// deleted editions.
+	entries := make([]Entry, 0, len(raw))
+	for i := 0; i < len(raw); {
+		j := i + 1
+		for j < len(raw) && raw[j].date.Equal(raw[i].date) {
+			j++
+		}
+		for k := j - 1; k >= i; k-- {
+			rf := raw[k]
+			p := filepath.Join(dir, rf.name)
+			sfi, err := os.Stat(p)
+			if err != nil {
+				if os.IsNotExist(err) {
+					continue
+				}
+				return nil, err
+			}
+			if sfi.Mode().IsRegular() && sfi.Size() > 0 {
+				entries = append(entries, Entry{
+					SourceID: sourceID,
+					Date:     rf.date,
+					Media:    rf.media,
+					Path:     p,
+				})
+				break
+			}
+		}
+		i = j
+	}
+
+	c := &sourceDirCache{
+		dirMT:   dirMT,
+		scanAt:  scanAt,
+		raw:     raw,
+		entries: entries,
+	}
+	s.idxMu.Lock()
+	if s.idxBySource == nil {
+		s.idxBySource = make(map[string]*sourceDirCache)
+	}
+	s.idxBySource[sourceID] = c
+	s.idxMu.Unlock()
+	return c, nil
+}
+
+func (s *Store) cachedSourceDir(sourceID string) *sourceDirCache {
+	c, _ := s.cachedSourceDirChecked(sourceID)
+	return c
 }
 
 // Put writes an edition to the archive atomically and returns its entry. When
@@ -90,6 +352,9 @@ func isArchiveExt(e string) bool {
 // archived PDF bytes are silently lost. Identical re-writes re-verify directory
 // durability without creating a duplicate revision.
 func (s *Store) Put(sourceID string, ed source.Edition) (Entry, error) {
+	if err := source.ValidateID(sourceID); err != nil {
+		return Entry{}, fmt.Errorf("archive: %w", err)
+	}
 	if ed.Date.IsZero() {
 		return Entry{}, fmt.Errorf("archive: edition for %s has zero date", sourceID)
 	}
@@ -111,7 +376,7 @@ func (s *Store) Put(sourceID string, ed source.Edition) (Entry, error) {
 	dst := filepath.Join(dir, dayStr+extStr)
 
 	var prevMtime time.Time
-	if existing, err := os.ReadFile(dst); err == nil && len(existing) > 0 { //nolint:gosec // G304: archive path rooted at s.Root with internal source id and formatted date
+	if existing, err := os.ReadFile(dst); err == nil && len(existing) > 0 { //nolint:gosec // G304: archive path rooted at s.Root with validated source id and formatted date
 		if bytes.Equal(existing, ed.Data) {
 			// Re-verify directory durability so a retry after a prior failed
 			// directory sync cannot acknowledge un-synced metadata.
@@ -121,6 +386,7 @@ func (s *Store) Put(sourceID string, ed source.Edition) (Entry, error) {
 			if err := syncDir(s.Root); err != nil {
 				return Entry{}, fmt.Errorf("archive: sync root %s: %w", s.Root, err)
 			}
+			s.invalidateSource(sourceID)
 			return Entry{SourceID: sourceID, Date: dayUTC(ed.Date), Media: ed.Media, Path: dst}, nil
 		}
 		fi, statErr := os.Stat(dst)
@@ -141,6 +407,7 @@ func (s *Store) Put(sourceID string, ed source.Edition) (Entry, error) {
 	if err := syncDir(s.Root); err != nil {
 		return Entry{}, fmt.Errorf("archive: sync root %s: %w", s.Root, err)
 	}
+	s.invalidateSource(sourceID)
 	return Entry{SourceID: sourceID, Date: dayUTC(ed.Date), Media: ed.Media, Path: dst}, nil
 }
 
@@ -276,6 +543,9 @@ func (s *Store) SetName(sourceID, name string) error {
 	if sourceID == "" || name == "" {
 		return nil
 	}
+	if err := source.ValidateID(sourceID); err != nil {
+		return fmt.Errorf("archive: %w", err)
+	}
 	dir := filepath.Join(s.Root, sourceID)
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return fmt.Errorf("archive: mkdir %s: %w", dir, err)
@@ -289,7 +559,11 @@ func (s *Store) SetName(sourceID, name string) error {
 	if err != nil {
 		return fmt.Errorf("archive: marshal meta for %s: %w", sourceID, err)
 	}
-	return writeAtomic(filepath.Join(dir, metaFile), b, time.Time{})
+	if err := writeAtomic(filepath.Join(dir, metaFile), b, time.Time{}); err != nil {
+		return err
+	}
+	s.invalidateSource(sourceID)
+	return nil
 }
 
 // Name returns the display name recorded for a source, or "" if none was ever
@@ -301,7 +575,10 @@ func (s *Store) Name(sourceID string) string {
 // meta reads a source's archive metadata, returning the zero value when absent
 // or unreadable (a pre-metadata archive is simply unlabeled, not an error).
 func (s *Store) meta(sourceID string) sourceMeta {
-	b, err := os.ReadFile(filepath.Join(s.Root, sourceID, metaFile)) //nolint:gosec // G304: archive path rooted at s.Root with an internal source id, not user input
+	if !source.ValidID(sourceID) {
+		return sourceMeta{}
+	}
+	b, err := os.ReadFile(filepath.Join(s.Root, sourceID, metaFile)) //nolint:gosec // G304: archive path rooted at s.Root with validated source id
 	if err != nil {
 		return sourceMeta{}
 	}
@@ -314,32 +591,50 @@ func (s *Store) meta(sourceID string) sourceMeta {
 
 // Has reports whether an edition for (sourceID, date's day) is already stored.
 func (s *Store) Has(sourceID string, date time.Time) bool {
-	if date.IsZero() {
-		return false
-	}
-	base := filepath.Join(s.Root, sourceID, date.UTC().Format(dateLayout))
-	for _, e := range []string{".pdf", ".png"} {
-		if fi, err := os.Stat(base + e); err == nil && fi.Size() > 0 {
-			return true
-		}
-	}
-	return false
+	_, ok := s.Get(sourceID, date)
+	return ok
 }
 
-// SourceIDs returns every source directory present in the archive, sorted.
+// SourceIDs returns every valid source directory present in the archive, sorted.
 func (s *Store) SourceIDs() []string {
-	dirs, err := os.ReadDir(s.Root)
-	if err != nil {
-		return nil
-	}
-	var out []string
-	for _, d := range dirs {
-		if d.IsDir() {
-			out = append(out, d.Name())
-		}
-	}
-	sort.Strings(out)
+	return s.cachedSourceIDs()
+}
+
+// Index returns the cached canonical edition index across all valid source
+// directories: oldest first, deduplicated per date (preferring PDF over image
+// extensions). Warm reads hit memory without per-file stat calls.
+func (s *Store) Index() map[string][]Entry {
+	out, _, _ := s.IndexChecked()
 	return out
+}
+
+// IndexChecked returns the canonical edition index along with any per-source
+// or root directory scan errors so callers that clean up derived artifacts
+// (such as thumbnails) never treat an unreadable directory as deleted editions.
+func (s *Store) IndexChecked() (map[string][]Entry, map[string]error, error) {
+	ids, err := s.cachedSourceIDsChecked()
+	if err != nil {
+		return nil, nil, err
+	}
+	out := make(map[string][]Entry, len(ids))
+	var srcErrs map[string]error
+	for _, id := range ids {
+		c, serr := s.cachedSourceDirChecked(id)
+		if serr != nil {
+			if srcErrs == nil {
+				srcErrs = make(map[string]error)
+			}
+			srcErrs[id] = serr
+			continue
+		}
+		if c == nil || len(c.entries) == 0 {
+			continue
+		}
+		cp := make([]Entry, len(c.entries))
+		copy(cp, c.entries)
+		out[id] = cp
+	}
+	return out, srcErrs, nil
 }
 
 // List returns a source's archived editions, oldest first.
@@ -348,74 +643,143 @@ func (s *Store) List(sourceID string) []Entry {
 }
 
 // Get returns the archived edition for (sourceID, date's day), if stored.
+// Prefers PDF over image extensions when multiple files share a date, matching
+// List, Newest, and Index.
 func (s *Store) Get(sourceID string, date time.Time) (Entry, bool) {
-	if date.IsZero() {
+	if !source.ValidID(sourceID) || date.IsZero() {
 		return Entry{}, false
 	}
-	base := filepath.Join(s.Root, sourceID, date.UTC().Format(dateLayout))
-	for _, e := range []string{".pdf", ".png"} {
-		if fi, err := os.Stat(base + e); err == nil && fi.Size() > 0 {
+	c := s.cachedSourceDir(sourceID)
+	if c == nil || len(c.raw) == 0 {
+		return Entry{}, false
+	}
+	day := dayUTC(date)
+	dir := filepath.Join(s.Root, sourceID)
+	// Binary-search past the last entry matching day, then walk backward so
+	// highest-ranked extensions (.pdf before .png/.jpg/.jpeg) are tried first.
+	end := sort.Search(len(c.raw), func(i int) bool { return c.raw[i].date.After(day) })
+	skipped := false
+	for i := end - 1; i >= 0 && c.raw[i].date.Equal(day); i-- {
+		rf := c.raw[i]
+		p := filepath.Join(dir, rf.name)
+		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 {
+			if skipped {
+				// An in-place truncation or removal changed which candidate won
+				// without updating dir mtime; drop the cached canonical slice.
+				s.invalidateSource(sourceID)
+			}
 			return Entry{
-				SourceID: sourceID, Date: dayUTC(date), Media: mediaFromExt(e),
-				Path: base + e,
+				SourceID: sourceID, Date: day, Media: rf.media, Path: p,
+			}, true
+		}
+		skipped = true
+	}
+	if skipped {
+		s.invalidateSource(sourceID)
+	}
+	return Entry{}, false
+}
+
+// OpenPDF opens the raw archived PDF for (sourceID, date's day) confined within
+// s.Root via os.Root, verifying the target is a non-empty regular file. Returns
+// os.ErrNotExist when no PDF exists on that date (including for image-only
+// editions, so image bytes are never served as application/pdf).
+func (s *Store) OpenPDF(sourceID string, date time.Time) (*os.File, os.FileInfo, error) {
+	if !source.ValidID(sourceID) || date.IsZero() {
+		return nil, nil, os.ErrNotExist
+	}
+	c := s.cachedSourceDir(sourceID)
+	if c == nil || len(c.raw) == 0 {
+		return nil, nil, os.ErrNotExist
+	}
+	day := dayUTC(date)
+	end := sort.Search(len(c.raw), func(i int) bool { return c.raw[i].date.After(day) })
+
+	var candidates []string
+	for i := end - 1; i >= 0 && c.raw[i].date.Equal(day); i-- {
+		if c.raw[i].media == source.MediaPDF {
+			candidates = append(candidates, c.raw[i].name)
+		}
+	}
+	if len(candidates) == 0 {
+		return nil, nil, os.ErrNotExist
+	}
+
+	root, err := os.OpenRoot(s.Root)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = root.Close() }()
+
+	for _, name := range candidates {
+		rel := filepath.Join(sourceID, name)
+		// Stat before opening so a FIFO or device node cannot block Open().
+		sfi, err := root.Stat(rel)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) || isRootEscapeErr(err) {
+				continue
+			}
+			return nil, nil, err
+		}
+		if !sfi.Mode().IsRegular() || sfi.Size() == 0 {
+			continue
+		}
+		f, err := root.Open(rel)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) || isRootEscapeErr(err) {
+				continue
+			}
+			return nil, nil, err
+		}
+		fi, err := f.Stat()
+		if err != nil {
+			_ = f.Close()
+			return nil, nil, err
+		}
+		if !fi.Mode().IsRegular() || fi.Size() == 0 {
+			_ = f.Close()
+			continue
+		}
+		return f, fi, nil
+	}
+	return nil, nil, os.ErrNotExist
+}
+
+func isRootEscapeErr(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "escapes from parent")
+}
+
+// Newest returns the newest stored edition for a source, matching the last
+// element of List (preferring PDF over image extensions on the same date)
+// while typically needing only a single stat call.
+func (s *Store) Newest(sourceID string) (Entry, bool) {
+	if !source.ValidID(sourceID) {
+		return Entry{}, false
+	}
+	c := s.cachedSourceDir(sourceID)
+	if c == nil || len(c.raw) == 0 {
+		return Entry{}, false
+	}
+	dir := filepath.Join(s.Root, sourceID)
+	for i := len(c.raw) - 1; i >= 0; i-- {
+		rf := c.raw[i]
+		p := filepath.Join(dir, rf.name)
+		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 {
+			return Entry{
+				SourceID: sourceID, Date: rf.date, Media: rf.media, Path: p,
 			}, true
 		}
 	}
 	return Entry{}, false
 }
 
-// Newest returns the newest stored edition for a source. os.ReadDir returns
-// entries sorted by filename; because fixed-width YYYYMMDD stems sort in the
-// same order as calendar dates, scanning in reverse typically finds the newest
-// non-empty edition with O(1) stat calls instead of stat-ing the full history.
-func (s *Store) Newest(sourceID string) (Entry, bool) {
-	dir := filepath.Join(s.Root, sourceID)
-	files, err := os.ReadDir(dir)
-	if err != nil {
-		return Entry{}, false
-	}
-	for i := len(files) - 1; i >= 0; i-- {
-		f := files[i]
-		if f.IsDir() {
-			continue
-		}
-		e := filepath.Ext(f.Name())
-		if !isArchiveExt(e) {
-			continue
-		}
-		stem := strings.TrimSuffix(f.Name(), e)
-		if len(stem) != len(dateLayout) {
-			continue
-		}
-		day, err := time.Parse(dateLayout, stem)
-		if err != nil {
-			continue
-		}
-		fi, err := f.Info()
-		if err != nil || fi.Size() == 0 {
-			continue
-		}
-		return Entry{
-			SourceID: sourceID, Date: day.UTC(), Media: mediaFromExt(e),
-			Path: filepath.Join(dir, f.Name()),
-		}, true
-	}
-	return Entry{}, false
-}
-
-// NewestAny returns the newest edition across all sources (the stale fallback).
+// NewestAny returns the newest edition across all valid sources (the stale
+// fallback).
 func (s *Store) NewestAny() (Entry, bool) {
-	dirs, err := os.ReadDir(s.Root)
-	if err != nil {
-		return Entry{}, false
-	}
 	var best Entry
 	found := false
-	for _, d := range dirs {
-		if !d.IsDir() {
-			continue
-		}
-		if e, ok := s.Newest(d.Name()); ok {
+	for _, id := range s.cachedSourceIDs() {
+		if e, ok := s.Newest(id); ok {
 			if !found || e.Date.After(best.Date) {
 				best, found = e, true
 			}
@@ -445,6 +809,7 @@ func (s *Store) Prune(retention time.Duration, now time.Time) (int, error) {
 		return 0, err
 	}
 	defer unlock()
+	defer s.invalidateAll()
 
 	cutoff := dayUTC(now.Add(-retention))
 	dirs, err := os.ReadDir(s.Root)
@@ -456,7 +821,7 @@ func (s *Store) Prune(retention time.Duration, now time.Time) (int, error) {
 	}
 	removed := 0
 	for _, d := range dirs {
-		if !d.IsDir() {
+		if !d.IsDir() || !source.ValidID(d.Name()) {
 			continue
 		}
 		dir := filepath.Join(s.Root, d.Name())
@@ -495,36 +860,26 @@ func (s *Store) Prune(retention time.Duration, now time.Time) (int, error) {
 	return removed, nil
 }
 
-// list returns a source's entries sorted ascending by date.
+// list returns a source's non-empty entries sorted ascending by (date, rank, name).
 func (s *Store) list(sourceID string) []Entry {
-	dir := filepath.Join(s.Root, sourceID)
-	files, err := os.ReadDir(dir)
-	if err != nil {
+	if !source.ValidID(sourceID) {
 		return nil
 	}
-	var out []Entry
-	for _, f := range files {
-		if f.IsDir() {
-			continue
-		}
-		e := filepath.Ext(f.Name())
-		if !isArchiveExt(e) {
-			continue
-		}
-		day, err := time.Parse(dateLayout, strings.TrimSuffix(f.Name(), e))
-		if err != nil {
-			continue
-		}
-		fi, err := f.Info()
-		if err != nil || fi.Size() == 0 {
+	c := s.cachedSourceDir(sourceID)
+	if c == nil || len(c.raw) == 0 {
+		return nil
+	}
+	dir := filepath.Join(s.Root, sourceID)
+	out := make([]Entry, 0, len(c.raw))
+	for _, rf := range c.raw {
+		p := filepath.Join(dir, rf.name)
+		if fi, err := os.Stat(p); err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
 			continue
 		}
 		out = append(out, Entry{
-			SourceID: sourceID, Date: day.UTC(), Media: mediaFromExt(e),
-			Path: filepath.Join(dir, f.Name()),
+			SourceID: sourceID, Date: rf.date, Media: rf.media, Path: p,
 		})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Date.Before(out[j].Date) })
 	return out
 }
 

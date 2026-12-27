@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"sync"
+
+	"github.com/kelchm/broadsheet/internal/source"
 )
 
 //go:embed catalog.json
@@ -40,6 +42,20 @@ func All() ([]Entry, error) {
 		parseEr = json.Unmarshal(raw, &entries)
 		if parseEr == nil && len(entries) == 0 {
 			parseEr = fmt.Errorf("catalog: embedded catalog is empty")
+		}
+		if parseEr == nil {
+			seen := make(map[string]struct{}, len(entries))
+			for _, e := range entries {
+				if err := source.ValidateID(e.ID); err != nil {
+					parseEr = fmt.Errorf("catalog: %w", err)
+					return
+				}
+				if _, dup := seen[e.ID]; dup {
+					parseEr = fmt.Errorf("catalog: duplicate source id %q", e.ID)
+					return
+				}
+				seen[e.ID] = struct{}{}
+			}
 		}
 	})
 	return entries, parseEr

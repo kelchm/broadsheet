@@ -263,6 +263,7 @@ type Engine struct {
 	store      *store.Store
 	reconciler *reconcile.Reconciler
 	cacheDir   string
+	thumbsDir  string
 	diskCache  *renderCache
 	cursors    Cursors
 	now        func() time.Time
@@ -284,8 +285,8 @@ type Engine struct {
 	renderSF singleflight.Group
 	// renderSem bounds rasterizations GLOBALLY: singleflight only collapses
 	// same-edition requests, and a page fanning out many different cold
-	// editions (the archive grid) would otherwise run them all at once and
-	// OOM small hosts. Renders queue instead.
+	// editions would otherwise run them all at once and OOM small hosts.
+	// Renders queue instead.
 	renderSem chan struct{}
 	// composeSem bounds concurrent master decodes (~20MB of pixels each) —
 	// kept tight so composes stacked on a running rasterization fit small hosts.
@@ -293,6 +294,35 @@ type Engine struct {
 	// variants memoizes small rendered outputs by content identity (the ETag),
 	// so thumbnail-heavy pages stop re-decoding masters on every image.
 	variants *variantCache
+
+	// liveMu/liveCount/liveIdle let background thumbnail generation yield
+	// renderSem immediately whenever a live display render is queued or active.
+	liveMu    sync.Mutex
+	liveCount int
+	liveIdle  chan struct{}
+
+	// Background thumbnail generation state.
+	thumbSF            singleflight.Group
+	thumbMu            sync.Mutex
+	thumbPending       []thumbKey
+	thumbQueued        map[thumbKey]struct{}
+	thumbFails         map[thumbFailKey]thumbFailState
+	thumbNotify        chan struct{}
+	thumbBackfillCh    chan struct{}
+	thumbBackfillDelay time.Duration
+
+	// Striped publication locks prevent an older thumbnail render from
+	// overwriting or deleting a newer revision's thumbnail without unbounded
+	// per-edition mutex retention.
+	thumbPubLocks [64]sync.Mutex
+
+	// Background goroutines started by StartReconciler, stopped cleanly on Close.
+	bgMu         sync.Mutex
+	bgClosed     bool
+	bgStopCtx    context.Context
+	bgStopCancel context.CancelFunc
+	bgCancels    []context.CancelFunc
+	bgWg         sync.WaitGroup
 
 	// cropEnabled gates the crop stage; cropper is the auto top/side/bottom
 	// detector applied to a decoded master before framing (a stored per-source
@@ -332,30 +362,49 @@ func New(cfg Config) (*Engine, error) {
 	}
 
 	archiveDir := filepath.Join(cfg.DataDir, "archive")
+	thumbsDir := filepath.Join(cfg.DataDir, "thumbs")
 	cacheDir := strings.TrimSpace(cfg.CacheDir)
 	if cacheDir == "" {
 		cacheDir = filepath.Join(cfg.DataDir, "cache")
 	}
 	cacheDir = filepath.Clean(cacheDir)
-	if err := checkDisjointDirs(archiveDir, cacheDir); err != nil {
+	checkAllDirs := func() error {
+		if err := checkDisjointDirs("archive", archiveDir, "thumbs", thumbsDir); err != nil {
+			return err
+		}
+		if err := checkDisjointDirs("archive", archiveDir, "cache", cacheDir); err != nil {
+			return err
+		}
+		return checkDisjointDirs("thumbs", thumbsDir, "cache", cacheDir)
+	}
+	if err := checkAllDirs(); err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(archiveDir, 0o750); err != nil {
 		return nil, fmt.Errorf("broadsheet: create %s: %w", archiveDir, err)
 	}
-	// Re-check once archiveDir exists so a previously-dangling symlink or a
-	// case-insensitive alias pointing at archiveDir is caught before creating
-	// or using cacheDir.
-	if err := checkDisjointDirs(archiveDir, cacheDir); err != nil {
+	if err := checkAllDirs(); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(thumbsDir, 0o750); err != nil {
+		return nil, fmt.Errorf("broadsheet: create %s: %w", thumbsDir, err)
+	}
+	if err := checkAllDirs(); err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(cacheDir, 0o750); err != nil {
 		return nil, fmt.Errorf("broadsheet: create %s: %w", cacheDir, err)
 	}
-	if err := checkDisjointDirs(archiveDir, cacheDir); err != nil {
+	if err := checkAllDirs(); err != nil {
 		return nil, err
 	}
 	cfg.CacheDir = cacheDir
+
+	// Migrate legacy malformed catalog ID directory (bra^pe-jdc -> bra-pe-jdc)
+	// once on startup before indexing, and warn on any other non-hidden
+	// directories whose name fails the source ID grammar so pre-existing data
+	// isn't silently orphaned.
+	migrateLegacyArchiveDirs(archiveDir, cfg.Logger)
 
 	// A pre-rename deployment's database moves over automatically — once,
 	// before the store opens it (WAL sidecars included).
@@ -390,6 +439,12 @@ func New(cfg Config) (*Engine, error) {
 			return nil, err
 		}
 	} else {
+		for _, s := range srcs {
+			if err := source.ValidateID(s.ID); err != nil {
+				_ = st.Close()
+				return nil, fmt.Errorf("broadsheet: %w", err)
+			}
+		}
 		// Embedder mode has no store to reconcile, but its archives should still
 		// be self-describing — label them from the configured sources. There's no
 		// prune here, so a label write failure is non-fatal; just note it.
@@ -402,21 +457,34 @@ func New(cfg Config) (*Engine, error) {
 		}
 	}
 
+	idleCh := make(chan struct{})
+	close(idleCh)
+	bgStopCtx, bgStopCancel := context.WithCancel(context.Background())
+
 	p := &Engine{
-		cfg:         cfg,
-		sources:     srcs,
-		archive:     arch,
-		renderer:    render.New(),
-		store:       st,
-		cacheDir:    cacheDir,
-		diskCache:   newRenderCache(cacheDir, cfg.CacheMaxBytes),
-		cursors:     cursors,
-		now:         time.Now,
-		renderSem:   make(chan struct{}, 1),
-		composeSem:  make(chan struct{}, 2),
-		variants:    newVariantCache(512, 256<<10),
-		cropEnabled: !cfg.DisableCrop,
-		cropper:     crop.NewContentTrim(),
+		cfg:                cfg,
+		sources:            srcs,
+		archive:            arch,
+		renderer:           render.New(),
+		store:              st,
+		cacheDir:           cacheDir,
+		thumbsDir:          thumbsDir,
+		diskCache:          newRenderCache(cacheDir, cfg.CacheMaxBytes),
+		cursors:            cursors,
+		now:                time.Now,
+		renderSem:          make(chan struct{}, 1),
+		composeSem:         make(chan struct{}, 2),
+		variants:           newVariantCache(512, 256<<10),
+		liveIdle:           idleCh,
+		thumbQueued:        make(map[thumbKey]struct{}),
+		thumbFails:         make(map[thumbFailKey]thumbFailState),
+		thumbNotify:        make(chan struct{}, 1),
+		thumbBackfillCh:    make(chan struct{}, 1),
+		thumbBackfillDelay: defaultThumbBackfillDelay,
+		bgStopCtx:          bgStopCtx,
+		bgStopCancel:       bgStopCancel,
+		cropEnabled:        !cfg.DisableCrop,
+		cropper:            crop.NewContentTrim(),
 	}
 	p.reconciler = &reconcile.Reconciler{
 		SourcesFn:        p.getSources, // live view: enable/disable applies next cycle
@@ -425,11 +493,28 @@ func New(cfg Config) (*Engine, error) {
 		Deps:             source.Deps{HTTP: &http.Client{Timeout: 30 * time.Second}, Logger: cfg.Logger},
 		ArchiveRetention: archiveRetention,
 		EventRetention:   defaultEventDays * 24 * time.Hour,
-		PruneCacheFn:     p.pruneDiskCache,
-		Interval:         cfg.PollInterval,
-		Logger:           cfg.Logger,
+		PruneCacheFn:     p.pruneCaches,
+		OnArchived: func(entry archive.Entry) {
+			p.QueueThumbnail(entry.SourceID, entry.Date)
+		},
+		Interval: cfg.PollInterval,
+		Logger:   cfg.Logger,
 	}
 	return p, nil
+}
+
+// pruneCaches cleans stale temp files, trims the render cache to its byte
+// budget, prunes orphaned/stale thumbnails, and kicks the background backfill
+// worker in case external files were dropped into the archive.
+func (p *Engine) pruneCaches(ctx context.Context, now time.Time) (int, error) {
+	removed, err := p.pruneDiskCache(ctx, now)
+	if thumbRemoved, terr := p.pruneThumbs(now); terr != nil {
+		p.cfg.Logger.Warn("thumbnail prune failed", "err", terr)
+	} else if thumbRemoved > 0 {
+		p.cfg.Logger.Info("pruned stale thumbnails", "count", thumbRemoved)
+	}
+	p.triggerThumbBackfill()
+	return removed, err
 }
 
 // pruneDiskCache cleans stale temp files and trims the render cache to its
@@ -459,23 +544,57 @@ func resolveArchiveRetention(days int) (time.Duration, error) {
 	return time.Duration(days) * 24 * time.Hour, nil
 }
 
-// checkDisjointDirs ensures CacheDir cannot overlap the durable archive tree
-// (same directory, parent, or child), so cache pruning can never touch archived
-// originals even under misconfiguration, symlinks, or case-insensitive aliases.
-func checkDisjointDirs(archiveDir, cacheDir string) error {
-	a, err := canonicalPath(archiveDir)
+// checkDisjointDirs ensures two data directories (archive, thumbs, cache)
+// cannot overlap (same directory, parent, or child), even under symlinks or
+// case-insensitive aliases.
+func checkDisjointDirs(labelA, dirA, labelB, dirB string) error {
+	a, err := canonicalPath(dirA)
 	if err != nil {
-		return fmt.Errorf("broadsheet: resolve archive dir: %w", err)
+		return fmt.Errorf("broadsheet: resolve %s dir: %w", labelA, err)
 	}
-	c, err := canonicalPath(cacheDir)
+	b, err := canonicalPath(dirB)
 	if err != nil {
-		return fmt.Errorf("broadsheet: resolve cache dir: %w", err)
+		return fmt.Errorf("broadsheet: resolve %s dir: %w", labelB, err)
 	}
-	if isSameOrSubpath(a, c) || isSameOrSubpath(c, a) ||
-		sameOrAncestorByStat(a, c) || sameOrAncestorByStat(c, a) {
-		return fmt.Errorf("broadsheet: CacheDir %q must not overlap archive directory %q", cacheDir, archiveDir)
+	if isSameOrSubpath(a, b) || isSameOrSubpath(b, a) ||
+		sameOrAncestorByStat(a, b) || sameOrAncestorByStat(b, a) {
+		return fmt.Errorf("broadsheet: %s directory %q must not overlap %s directory %q", labelB, dirB, labelA, dirA)
 	}
 	return nil
+}
+
+// migrateLegacyArchiveDirs renames known historical malformed source ID
+// directories (such as bra^pe-jdc -> bra-pe-jdc) once on boot when the target
+// does not yet exist, and logs a warning for any other non-hidden directory
+// that does not match the source ID grammar.
+func migrateLegacyArchiveDirs(archiveDir string, logger *slog.Logger) {
+	legacyRenames := map[string]string{
+		"bra^pe-jdc": "bra-pe-jdc",
+	}
+	for oldID, newID := range legacyRenames {
+		oldPath := filepath.Join(archiveDir, oldID)
+		newPath := filepath.Join(archiveDir, newID)
+		if fi, err := os.Stat(oldPath); err == nil && fi.IsDir() {
+			if _, dstErr := os.Stat(newPath); os.IsNotExist(dstErr) {
+				if err := os.Rename(oldPath, newPath); err != nil {
+					logger.Warn("failed to migrate legacy archive directory",
+						"from", oldID, "to", newID, "err", err)
+				} else {
+					logger.Info("migrated legacy archive directory", "from", oldID, "to", newID)
+				}
+			}
+		}
+	}
+	dirs, err := os.ReadDir(archiveDir)
+	if err != nil {
+		return
+	}
+	for _, d := range dirs {
+		if !d.IsDir() || strings.HasPrefix(d.Name(), ".") || source.ValidID(d.Name()) {
+			continue
+		}
+		logger.Warn("ignoring archive directory with invalid source id", "dir", d.Name())
+	}
 }
 
 // sameOrAncestorByStat reports whether base exists on disk and matches target
@@ -532,12 +651,6 @@ func isSameOrSubpath(base, target string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-// stampArchiveLabels writes each source's display name into its archive metadata
-// so history stays labeled — and the archive stays self-describing and portable —
-// after a paper leaves the catalog and its store row is pruned. It only touches
-// ids that already have an archive directory (SetName is a no-op for a blank name
-// and rewrites only when the name changed), so it never creates directories and
-// never clobbers a transplanted archive that already carries its own label.
 // stampArchiveLabels writes each source's display name into its archive metadata
 // so history stays labeled — and the archive stays self-describing and portable —
 // after a paper leaves the catalog and its store row is pruned. It only touches
@@ -653,15 +766,12 @@ func (p *Engine) ArchiveName(id string) string {
 // with its own age-based lifetime, so a dropped paper's front pages remain here
 // (and renderable, via knownSource) rather than vanishing the moment it's removed.
 func (p *Engine) ArchiveIndex() map[string][]time.Time {
-	out := map[string][]time.Time{}
-	for _, id := range p.archive.SourceIDs() {
-		var dates []time.Time
-		var last time.Time
-		for _, entry := range p.archive.List(id) {
-			if !entry.Date.Equal(last) {
-				dates = append(dates, entry.Date)
-				last = entry.Date
-			}
+	idx := p.archive.Index()
+	out := make(map[string][]time.Time, len(idx))
+	for id, entries := range idx {
+		dates := make([]time.Time, len(entries))
+		for i, entry := range entries {
+			dates[i] = entry.Date
 		}
 		if len(dates) > 0 {
 			out[id] = dates
@@ -674,7 +784,7 @@ func (p *Engine) ArchiveIndex() map[string][]time.Time {
 // Disabled catalog papers remain addressable — their history outlives the
 // toggle. Same-day duplicates (media-type changes on re-post) are collapsed.
 func (p *Engine) ListEditions(sourceID string) ([]time.Time, error) {
-	if !p.knownSource(sourceID) {
+	if !source.ValidID(sourceID) || !p.knownSource(sourceID) {
 		return nil, fmt.Errorf("%w: %q", ErrUnknownSource, sourceID)
 	}
 	entries := p.archive.List(sourceID)
@@ -691,7 +801,7 @@ func (p *Engine) ListEditions(sourceID string) ([]time.Time, error) {
 
 // RenderEdition renders a specific archived edition of a source.
 func (p *Engine) RenderEdition(ctx context.Context, sourceID string, date time.Time, opts ...RenderOptions) (*Result, error) {
-	if !p.knownSource(sourceID) {
+	if !source.ValidID(sourceID) || !p.knownSource(sourceID) {
 		return nil, fmt.Errorf("%w: %q", ErrUnknownSource, sourceID)
 	}
 	entry, ok := p.archive.Get(sourceID, date)
@@ -789,6 +899,9 @@ func loadEnabled(st *store.Store, logger *slog.Logger) ([]source.Source, error) 
 // readable and renderable until its editions age out on the normal retention.
 // Catalog membership and the archive are independent lifetimes.
 func (p *Engine) knownSource(id string) bool {
+	if !source.ValidID(id) {
+		return false
+	}
 	if source.ByID(p.getSources(), id) != nil {
 		return true
 	}
@@ -853,18 +966,50 @@ func importLegacyState(st *store.Store, path string, logger *slog.Logger) {
 		"sources", len(snap.Sources), "versions", len(snap.Versions))
 }
 
-// Close releases the engine's persistent resources (the store's database
-// handle). Call it when done with an engine constructed by New; the server
-// does so on shutdown, and embedders constructing engines dynamically must
-// too. Render/read calls must not race Close.
+// Close stops any background loops started by StartReconciler and releases the
+// engine's persistent resources (the store's database handle). Call it when done
+// with an engine constructed by New; the server does so on shutdown, and
+// embedders constructing engines dynamically must too. Render/read calls must
+// not race Close.
 func (p *Engine) Close() error {
+	p.bgMu.Lock()
+	p.bgClosed = true
+	cancels := p.bgCancels
+	p.bgCancels = nil
+	stopCancel := p.bgStopCancel
+	p.bgMu.Unlock()
+	if stopCancel != nil {
+		stopCancel()
+	}
+	for _, cancel := range cancels {
+		cancel()
+	}
+	p.bgWg.Wait()
 	return p.store.Close()
 }
 
-// StartReconciler launches the background mirror loop in its own goroutine. It
-// reconciles immediately, then every PollInterval, until ctx is canceled.
+// StartReconciler launches the background mirror loop and background thumbnail
+// generator/backfill worker. Both run until ctx is canceled or Close is called.
 func (p *Engine) StartReconciler(ctx context.Context) {
-	go p.reconciler.Run(ctx)
+	bgCtx, cancel := context.WithCancel(ctx)
+	p.bgMu.Lock()
+	if p.bgClosed {
+		p.bgMu.Unlock()
+		cancel()
+		return
+	}
+	p.bgCancels = append(p.bgCancels, cancel)
+	p.bgWg.Add(2)
+	p.bgMu.Unlock()
+
+	go func() {
+		defer p.bgWg.Done()
+		p.reconciler.Run(bgCtx)
+	}()
+	go func() {
+		defer p.bgWg.Done()
+		p.runThumbWorker(bgCtx)
+	}()
 }
 
 // Poll runs a single reconcile pass across all sources synchronously.
@@ -943,17 +1088,16 @@ func (p *Engine) serve(ctx context.Context, entry archive.Entry, stale bool, opt
 	if err != nil {
 		return nil, fmt.Errorf("broadsheet: stat archive: %w", err)
 	}
-	srcMtime := srcInfo.ModTime().UTC()
 
-	// The cache key carries both the archived artifact's exact nanosecond mtime
-	// and the master width: corrections and BROADSHEET_WIDTH changes naturally
-	// miss without relying on the cache filesystem's timestamp precision.
-	pngPath := filepath.Join(p.cacheDir, entry.SourceID,
-		fmt.Sprintf("%s.%d.w%d.png", entry.Date.UTC().Format("20060102"), srcMtime.UnixNano(), master))
+	// The cache key carries the archived artifact's exact nanosecond mtime,
+	// canonical extension/size identity, and master width: corrections, same-
+	// mtime extension switches, and BROADSHEET_WIDTH changes naturally miss
+	// without relying on the cache filesystem's timestamp precision.
+	pngPath := p.masterPNGPath(entry, srcInfo, master)
 
 	// Resolve the crop plan up front so its identity folds into the ETag. Auto
-	// detection is deterministic in the master bytes (the archive mtime in the
-	// ETag pins them), so a version token suffices; a stored override carries
+	// detection is deterministic in the master bytes (the archive identity in
+	// the ETag pins them), so a version token suffices; a stored override carries
 	// its own updated_at token.
 	plan := p.resolveCrop(entry.SourceID)
 
@@ -963,9 +1107,9 @@ func (p *Engine) serve(ctx context.Context, entry archive.Entry, stale bool, opt
 	}
 
 	// Fast path: check the variant cache against the archived artifact's exact
-	// mtime before touching CacheDir, avoiding opening (or re-rendering an
-	// evicted) master PNG on hot thumbnail hits.
-	etag := contentETag(entry, srcMtime, master, opts, plan.token)
+	// identity before touching CacheDir, avoiding opening (or re-rendering an
+	// evicted) master PNG on hot hits.
+	etag := contentETag(entry, srcInfo, master, opts, plan.token)
 	if cached, ok := p.variants.get(etag); ok {
 		out := *cached
 		out.Stale = stale
@@ -1077,6 +1221,11 @@ func (p *Engine) openCachedMaster(ctx context.Context, entry archive.Entry, pngP
 				// the rest. renderTimeout bounds both the queue wait and the render.
 				rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), renderTimeout)
 				defer cancel()
+				// Signal a live display render so background thumbnail work
+				// yields renderSem immediately.
+				p.beginLiveRender()
+				defer p.endLiveRender()
+
 				// Queue for the global render slot — see renderSem.
 				select {
 				case p.renderSem <- struct{}{}:
@@ -1188,16 +1337,17 @@ func (c *variantCache) put(key string, r *Result) {
 }
 
 // contentETag builds a strong validator over everything that determines the
-// response bytes: the edition identity (source + date + the served render's
-// mtime, which is stamped from the artifact it was rendered from — a corrected
-// edition changes it), the build version (render-code changes must invalidate
+// response bytes: the edition identity (source + date + artifact filename,
+// size, and nanosecond mtime — so corrections and same-mtime extension switches
+// both invalidate it), the build version (render-code changes must invalidate
 // client caches), the master width, the framing parameters, and the crop token
 // (a detector-version or override-updated_at string, so a re-crop invalidates
 // caches). Pre-quoted for direct use as an HTTP ETag.
-func contentETag(entry archive.Entry, renderMtime time.Time, master int, opts RenderOptions, cropToken string) string {
+func contentETag(entry archive.Entry, srcInfo os.FileInfo, master int, opts RenderOptions, cropToken string) string {
 	h := fnv.New64a()
-	_, _ = fmt.Fprintf(h, "%s|%s|%d|%s|%d|%d|%d|%s|%g|%s",
-		entry.SourceID, entry.Date.UTC().Format("20060102"), renderMtime.UnixNano(),
+	_, _ = fmt.Fprintf(h, "%s|%s|%s|%d|%d|%s|%d|%d|%d|%s|%g|%s",
+		entry.SourceID, entry.Date.UTC().Format("20060102"),
+		filepath.Base(entry.Path), srcInfo.Size(), srcInfo.ModTime().UTC().UnixNano(),
 		buildinfo.Version,
 		master, opts.OutputWidth, opts.OutputHeight, opts.Fit, opts.MarginPct, cropToken)
 	return fmt.Sprintf("%q", strconv.FormatUint(h.Sum64(), 16))

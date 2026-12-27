@@ -229,6 +229,29 @@ func TestEncodePNG_WritesTrue8BitGrayAndOpenRejectsTIFF(t *testing.T) {
 	}
 }
 
+func TestEncodeJPEG_GrayscaleOutput(t *testing.T) {
+	src := image.NewRGBA(image.Rect(0, 0, 24, 36))
+	for y := 0; y < 36; y++ {
+		for x := 0; x < 24; x++ {
+			src.SetRGBA(x, y, color.RGBA{R: 200, G: 100, B: 50, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := EncodeJPEG(&buf, src, 75); err != nil {
+		t.Fatalf("EncodeJPEG: %v", err)
+	}
+	decoded, err := jpeg.Decode(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatalf("jpeg.Decode: %v", err)
+	}
+	if _, ok := decoded.(*image.Gray); !ok {
+		t.Errorf("decoded type = %T, want *image.Gray", decoded)
+	}
+	if decoded.Bounds().Dx() != 24 || decoded.Bounds().Dy() != 36 {
+		t.Errorf("decoded bounds = %v, want 24x36", decoded.Bounds())
+	}
+}
+
 func BenchmarkResize_MasterToThumb(b *testing.B) {
 	src := NewGray(1600, 2400, 128)
 	b.ResetTimer()

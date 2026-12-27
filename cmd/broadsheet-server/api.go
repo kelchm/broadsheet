@@ -8,7 +8,10 @@ package main
 import (
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -186,4 +189,81 @@ func handleEdition(p *broadsheet.Engine) http.HandlerFunc {
 		}
 		writeImageBody(w, res)
 	}
+}
+
+// GET /paper/{id}/{date}.pdf — raw archived PDF streamed directly without
+// rasterization. Serves only actual PDF files (404 for image-only editions)
+// with nosniff and safe inline/attachment disposition headers.
+func handleEditionPDF(p *broadsheet.Engine) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		date, err := time.Parse("20060102", chi.URLParam(r, "date"))
+		if err != nil {
+			http.Error(w, "invalid date (want YYYYMMDD)", http.StatusBadRequest)
+			return
+		}
+		af, err := p.OpenPDF(chi.URLParam(r, "id"), date)
+		if err != nil {
+			writeEngineError(w, err)
+			return
+		}
+		defer func() { _ = af.File.Close() }()
+
+		filename := fmt.Sprintf("%s-%s.pdf", af.SourceID, af.Date.UTC().Format("20060102"))
+		disp := "inline"
+		if dl := r.URL.Query().Get("download"); dl == "1" || strings.EqualFold(dl, "true") {
+			disp = "attachment"
+		}
+		w.Header().Set("Content-Type", "application/pdf")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`%s; filename="%s"`, disp, filename))
+		w.Header().Set("ETag", af.ETag)
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		w.Header().Set("X-Broadsheet-Source", af.SourceID)
+		http.ServeContent(w, r, filename, af.ModTime, af.File)
+	}
+}
+
+// GET /paper/{id}/{date}.thumb.jpg — pre-generated 320px cropped grayscale
+// JPEG thumbnail for a dated edition. Never blocks on MuPDF.
+func handleEditionThumb(p *broadsheet.Engine) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		date, err := time.Parse("20060102", chi.URLParam(r, "date"))
+		if err != nil {
+			http.Error(w, "invalid date (want YYYYMMDD)", http.StatusBadRequest)
+			return
+		}
+		af, err := p.OpenThumbnail(chi.URLParam(r, "id"), date)
+		serveThumbnail(w, r, af, err)
+	}
+}
+
+// GET /paper/{id}.thumb.jpg — pre-generated thumbnail for a source's newest
+// archived edition. Never blocks on MuPDF.
+func handlePaperThumb(p *broadsheet.Engine) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		af, err := p.OpenLatestThumbnail(chi.URLParam(r, "id"))
+		serveThumbnail(w, r, af, err)
+	}
+}
+
+func serveThumbnail(w http.ResponseWriter, r *http.Request, af *broadsheet.ArchiveFile, err error) {
+	if err != nil {
+		if errors.Is(err, broadsheet.ErrThumbnailPending) {
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("X-Broadsheet-Thumbnail", "pending")
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		writeEngineError(w, err)
+		return
+	}
+	defer func() { _ = af.File.Close() }()
+
+	filename := fmt.Sprintf("%s-%s.thumb.jpg", af.SourceID, af.Date.UTC().Format("20060102"))
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("ETag", af.ETag)
+	w.Header().Set("Cache-Control", "public, max-age=300")
+	w.Header().Set("X-Broadsheet-Source", af.SourceID)
+	http.ServeContent(w, r, filename, af.ModTime, af.File)
 }
