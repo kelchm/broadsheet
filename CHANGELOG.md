@@ -6,6 +6,12 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Fixed: high idle memory use after PDF thumbnail backfills
+
+MuPDF now renders on one OS thread and calls `malloc_trim(0)` after each
+document on Linux with glibc. The container also sets `MALLOC_ARENA_MAX=2`
+to limit memory retained by other threads.
+
 ### Added: infinite-scroll archive browser, raw PDF streaming, and background thumbnails
 
 Browsing multi-year permanent archives is now fast, vertical, and decoupled from
