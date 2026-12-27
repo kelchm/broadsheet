@@ -6,6 +6,35 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Added: infinite-scroll archive browser, raw PDF streaming, and background thumbnails
+
+Browsing multi-year permanent archives is now fast, vertical, and decoupled from
+live display rendering:
+
+- **Infinite-scroll `/admin/archive` browser:** replaced the 21-column
+  horizontal table with a vertical, date-descending front-page gallery backed by
+  htmx infinite scroll (`/admin/fragments/archive`), paper filtering
+  (`?source=<id>`), inclusive date jumping (`?date=YYYY-MM-DD`), and per-day
+  missing-edition gap indicators.
+- **Raw archived PDF endpoint (`GET /paper/{id}/{date}.pdf`):** streams archived
+  PDFs directly from `archive/` via `os.Root` confinement and regular-file
+  checks with `Content-Type: application/pdf`, `X-Content-Type-Options: nosniff`,
+  safe `Content-Disposition` (`inline` by default, `attachment` with
+  `?download=1`), `ETag`, and `Range` support. Image-only editions return `404`.
+- **Background 320px JPEG thumbnails (`<BROADSHEET_DATA_DIR>/thumbs/`):**
+  generated asynchronously on archive ingest and via a low-priority newest-first
+  backfill that yields the rasterizer slot to live display renders, without
+  writing master PNGs into `BROADSHEET_CACHE_DIR`. Served non-blockingly at
+  `GET /paper/{id}/{date}.thumb.jpg` and `GET /paper/{id}.thumb.jpg`, and used
+  by both `/admin/archive` and `/admin/papers`.
+- **Validated source IDs & in-memory archive index:** enforced the
+  `[a-z0-9]+(?:-[a-z0-9]+)*` source ID grammar (1–64 bytes) across catalog load,
+  archive storage, and HTTP lookups (logging a startup warning for any
+  non-hidden archive directory with an invalid name); unified same-day
+  extension precedence (preferring `.pdf` over image extensions); and added an
+  in-memory directory index invalidated on writes/prunes and directory mtime
+  changes.
+
 ### Changed: permanent PDF archival by default and self-bounding render cache
 
 Archived source PDFs are now kept forever by default, archive writes are

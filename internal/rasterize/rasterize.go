@@ -7,11 +7,22 @@
 // backends without touching callers.
 package rasterize
 
-import "context"
+import (
+	"context"
+	"image"
+)
 
 // Rasterizer converts a PDF on disk to a PNG on disk.
 type Rasterizer interface {
 	// Rasterize reads the PDF at pdfPath and writes a PNG to pngPath.
 	// The output is grayscale, width pixels wide, and aspect-ratio preserved.
 	Rasterize(ctx context.Context, pdfPath, pngPath string, width int) error
+}
+
+// ImageRasterizer is an optional Rasterizer extension that returns the
+// rasterized grayscale image directly in memory without writing a PNG file.
+// Callers that only need a derived artifact (such as a JPEG thumbnail) can
+// avoid encoding and persisting a multi-megabyte master PNG.
+type ImageRasterizer interface {
+	RasterizeImage(ctx context.Context, pdfPath string, width int) (*image.Gray, error)
 }

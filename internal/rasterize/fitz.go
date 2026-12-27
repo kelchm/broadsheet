@@ -3,6 +3,7 @@ package rasterize
 import (
 	"context"
 	"fmt"
+	"image"
 	"math"
 	"os"
 	"path/filepath"
@@ -30,22 +31,23 @@ func NewFitz() *FitzRasterizer {
 	return &FitzRasterizer{}
 }
 
-// Rasterize implements Rasterizer.
-func (f *FitzRasterizer) Rasterize(ctx context.Context, pdfPath, pngPath string, width int) error {
+// RasterizeImage implements ImageRasterizer, returning an 8-bit grayscale
+// image of page 0 scaled to width without encoding a PNG to disk.
+func (f *FitzRasterizer) RasterizeImage(ctx context.Context, pdfPath string, width int) (*image.Gray, error) {
 	// Each rasterization transiently allocates ~150-200MB (full-page RGBA +
 	// grayscale clone). Go returns freed heap to the OS lazily, so a sequence
-	// of renders (the archive grid warming up) ratchets RSS toward an OOM on
-	// small hosts even though renders are serialized. Force the release before
-	// the next queued render starts; at our cadence the full GC is free.
+	// of renders ratchets RSS toward an OOM on small hosts even though renders
+	// are serialized. Force the release before the next queued render starts;
+	// at our cadence the full GC is free.
 	defer debug.FreeOSMemory()
 	doc, err := fitz.New(pdfPath)
 	if err != nil {
-		return fmt.Errorf("rasterize: open pdf %s: %w", pdfPath, err)
+		return nil, fmt.Errorf("rasterize: open pdf %s: %w", pdfPath, err)
 	}
 	defer func() { _ = doc.Close() }()
 
 	if doc.NumPage() == 0 {
-		return fmt.Errorf("rasterize: pdf %s has no pages", pdfPath)
+		return nil, fmt.Errorf("rasterize: pdf %s has no pages", pdfPath)
 	}
 
 	dpi := f.DPI
@@ -56,22 +58,30 @@ func (f *FitzRasterizer) Rasterize(ctx context.Context, pdfPath, pngPath string,
 	// The stages below each allocate a full-page image; give a canceled caller
 	// its answer between them instead of burning CPU on a render nobody wants.
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("rasterize: %w", err)
+		return nil, fmt.Errorf("rasterize: %w", err)
 	}
 	img, err := doc.ImageDPI(0, dpi)
 	if err != nil {
-		return fmt.Errorf("rasterize: render page 0: %w", err)
+		return nil, fmt.Errorf("rasterize: render page 0: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("rasterize: %w", err)
+		return nil, fmt.Errorf("rasterize: %w", err)
 	}
 
 	// Grayscale into an 8-bit buffer (a quarter of RGBA — the raster is the
 	// largest allocation in the process), then downscale directly in 8-bit
-	// grayscale and write an 8-bit grayscale PNG.
+	// grayscale.
 	gray := imgops.ToGray(img)
 	img = nil //nolint:ineffassign,wastedassign // release the raster before the resize allocates
-	resized := imgops.Resize(gray, width, 0)
+	return imgops.Resize(gray, width, 0), nil
+}
+
+// Rasterize implements Rasterizer.
+func (f *FitzRasterizer) Rasterize(ctx context.Context, pdfPath, pngPath string, width int) error {
+	resized, err := f.RasterizeImage(ctx, pdfPath, width)
+	if err != nil {
+		return err
+	}
 
 	// Write atomically: encode to a temp file in the destination directory,
 	// then rename into place. This guarantees a concurrent reader (or a second

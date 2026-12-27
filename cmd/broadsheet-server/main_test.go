@@ -2,11 +2,14 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"image/jpeg"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -950,4 +953,346 @@ func TestParseServerConfig(t *testing.T) {
 			t.Errorf("legacy = %v, want empty when BROADSHEET_* is set", legacy)
 		}
 	})
+}
+
+func TestPDFEndpoint_HeadersRange304AndGuards(t *testing.T) {
+	dir := t.TempDir()
+	arch := &archive.Store{Root: filepath.Join(dir, "archive")}
+	d := time.Date(2026, 6, 30, 0, 0, 0, 0, time.UTC)
+	pdfBytes := []byte("%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n")
+	if _, err := arch.Put("ny-nyt", source.Edition{
+		Date: d, Media: source.MediaPDF, Data: pdfBytes,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var pngBuf bytes.Buffer
+	if err := imgops.EncodePNG(&pngBuf, imgops.NewGray(32, 48, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := arch.Put("img-only", source.Edition{
+		Date: d, Media: source.MediaImage, Data: pngBuf.Bytes(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlink pointing outside the archive root must never be served.
+	outside := filepath.Join(t.TempDir(), "secret.pdf")
+	if err := os.WriteFile(outside, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(arch.Root, "escape"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(arch.Root, "escape", "20260630.pdf")); err != nil {
+		t.Fatal(err)
+	}
+
+	p, err := broadsheet.New(broadsheet.Config{
+		DataDir: dir,
+		Width:   64,
+		Sources: []broadsheet.Source{
+			{ID: "ny-nyt", DisplayName: "The New York Times"},
+			{ID: "img-only", DisplayName: "Image Only"},
+			{ID: "escape", DisplayName: "Escape Test"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+
+	srv := httptest.NewServer(newRouter(p, slog.New(slog.DiscardHandler), ""))
+	t.Cleanup(srv.Close)
+
+	// Happy path: inline PDF with security headers and strong ETag.
+	resp := get(t, srv.URL+"/paper/ny-nyt/20260630.pdf")
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET .pdf = %d, want 200", resp.StatusCode)
+	}
+	if !bytes.Equal(body, pdfBytes) {
+		t.Errorf("PDF body = %q, want %q", body, pdfBytes)
+	}
+	if got := resp.Header.Get("Content-Type"); got != "application/pdf" {
+		t.Errorf("Content-Type = %q, want application/pdf", got)
+	}
+	if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("X-Content-Type-Options = %q, want nosniff", got)
+	}
+	if got := resp.Header.Get("Content-Disposition"); got != `inline; filename="ny-nyt-20260630.pdf"` {
+		t.Errorf("Content-Disposition = %q", got)
+	}
+	etag := resp.Header.Get("ETag")
+	if etag == "" {
+		t.Fatal("missing ETag on PDF response")
+	}
+
+	// ?download=1 switches disposition to attachment.
+	dlResp := get(t, srv.URL+"/paper/ny-nyt/20260630.pdf?download=1")
+	if got := dlResp.Header.Get("Content-Disposition"); got != `attachment; filename="ny-nyt-20260630.pdf"` {
+		t.Errorf("download Content-Disposition = %q", got)
+	}
+
+	// Conditional GET with ETag -> 304 Not Modified.
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/paper/ny-nyt/20260630.pdf", nil)
+	req.Header.Set("If-None-Match", etag)
+	condResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = condResp.Body.Close()
+	if condResp.StatusCode != http.StatusNotModified {
+		t.Errorf("conditional GET = %d, want 304", condResp.StatusCode)
+	}
+
+	// Byte-range request -> 206 Partial Content.
+	req, _ = http.NewRequest(http.MethodGet, srv.URL+"/paper/ny-nyt/20260630.pdf", nil)
+	req.Header.Set("Range", "bytes=0-7")
+	rangeResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rangeBody, _ := io.ReadAll(rangeResp.Body)
+	_ = rangeResp.Body.Close()
+	if rangeResp.StatusCode != http.StatusPartialContent || string(rangeBody) != "%PDF-1.7" {
+		t.Errorf("Range GET = (%d, %q), want (206, %%PDF-1.7)", rangeResp.StatusCode, rangeBody)
+	}
+
+	// Image-only edition must return 404 (never serve PNG as PDF).
+	if r := get(t, srv.URL+"/paper/img-only/20260630.pdf"); r.StatusCode != http.StatusNotFound {
+		t.Errorf("image-only .pdf = %d, want 404", r.StatusCode)
+	}
+	// Bad date -> 400; unknown source -> 404.
+	if r := get(t, srv.URL+"/paper/ny-nyt/bad.pdf"); r.StatusCode != http.StatusBadRequest {
+		t.Errorf("bad date .pdf = %d, want 400", r.StatusCode)
+	}
+	if r := get(t, srv.URL+"/paper/unknown/20260630.pdf"); r.StatusCode != http.StatusNotFound {
+		t.Errorf("unknown source .pdf = %d, want 404", r.StatusCode)
+	}
+	// Escaping symlink must return clean 404 without leaking outside bytes.
+	escResp := get(t, srv.URL+"/paper/escape/20260630.pdf")
+	escBody, _ := io.ReadAll(escResp.Body)
+	if escResp.StatusCode != http.StatusNotFound || strings.Contains(string(escBody), "secret") {
+		t.Fatalf("escaping symlink served (%d, %q), want 404", escResp.StatusCode, escBody)
+	}
+
+	// HTTP precondition ordering: failing If-Match + If-None-Match: * must return 412 (not 304).
+	req, _ = http.NewRequest(http.MethodGet, srv.URL+"/paper/ny-nyt/20260630.pdf", nil)
+	req.Header.Set("If-Match", `"wrong"`)
+	req.Header.Set("If-None-Match", "*")
+	preResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = preResp.Body.Close()
+	if preResp.StatusCode != http.StatusPreconditionFailed {
+		t.Errorf("PDF If-Match mismatch + If-None-Match:* = %d, want 412", preResp.StatusCode)
+	}
+}
+
+func TestThumbnailEndpointsAndPapersPage(t *testing.T) {
+	dir := t.TempDir()
+	arch := &archive.Store{Root: filepath.Join(dir, "archive")}
+	d := time.Date(2026, 6, 30, 0, 0, 0, 0, time.UTC)
+
+	var pngBuf bytes.Buffer
+	if err := imgops.EncodePNG(&pngBuf, imgops.NewGray(400, 600, 80)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := arch.Put("ny-nyt", source.Edition{
+		Date: d, Media: source.MediaImage, Data: pngBuf.Bytes(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	p, err := broadsheet.New(broadsheet.Config{DataDir: dir, Width: 400})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+
+	srv := httptest.NewServer(newRouter(p, slog.New(slog.DiscardHandler), ""))
+	t.Cleanup(srv.Close)
+
+	// Before thumbnail generation: 404 pending, no-store, non-blocking.
+	resp := get(t, srv.URL+"/paper/ny-nyt/20260630.thumb.jpg")
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("pending dated thumb = %d, want 404", resp.StatusCode)
+	}
+	if got := resp.Header.Get("X-Broadsheet-Thumbnail"); got != "pending" {
+		t.Errorf("X-Broadsheet-Thumbnail = %q, want pending", got)
+	}
+	if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+		t.Errorf("pending Cache-Control = %q, want no-store", got)
+	}
+	if r := get(t, srv.URL+"/paper/ny-nyt.thumb.jpg"); r.StatusCode != http.StatusNotFound {
+		t.Errorf("pending latest thumb = %d, want 404", r.StatusCode)
+	}
+
+	// /admin/papers must never fall back to /paper/ny-nyt.png?w=72.
+	papersResp := get(t, srv.URL+"/admin/papers")
+	papersHTML, _ := io.ReadAll(papersResp.Body)
+	if strings.Contains(string(papersHTML), ".png?w=72") {
+		t.Error("/admin/papers still references master-render .png?w=72")
+	}
+
+	// Generate the thumbnail synchronously and verify both routes + /admin/papers.
+	if err := p.GenerateThumbnail(context.Background(), "ny-nyt", d); err != nil {
+		t.Fatalf("GenerateThumbnail: %v", err)
+	}
+
+	for _, path := range []string{"/paper/ny-nyt/20260630.thumb.jpg", "/paper/ny-nyt.thumb.jpg"} {
+		r := get(t, srv.URL+path)
+		b, _ := io.ReadAll(r.Body)
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200", path, r.StatusCode)
+		}
+		if ct := r.Header.Get("Content-Type"); ct != "image/jpeg" {
+			t.Errorf("%s Content-Type = %q, want image/jpeg", path, ct)
+		}
+		if _, err := jpeg.Decode(bytes.NewReader(b)); err != nil {
+			t.Errorf("%s invalid JPEG: %v", path, err)
+		}
+		if etag := r.Header.Get("ETag"); etag == "" {
+			t.Errorf("%s missing ETag", path)
+		} else {
+			req, _ := http.NewRequest(http.MethodGet, srv.URL+path, nil)
+			req.Header.Set("If-None-Match", etag)
+			c, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = c.Body.Close()
+			if c.StatusCode != http.StatusNotModified {
+				t.Errorf("%s conditional GET = %d, want 304", path, c.StatusCode)
+			}
+			// Failing If-Match + If-None-Match: * must return 412 (not 304).
+			req2, _ := http.NewRequest(http.MethodGet, srv.URL+path, nil)
+			req2.Header.Set("If-Match", `"wrong"`)
+			req2.Header.Set("If-None-Match", "*")
+			c2, err := http.DefaultClient.Do(req2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = c2.Body.Close()
+			if c2.StatusCode != http.StatusPreconditionFailed {
+				t.Errorf("%s If-Match mismatch + If-None-Match:* = %d, want 412", path, c2.StatusCode)
+			}
+		}
+	}
+
+	papersResp = get(t, srv.URL+"/admin/papers")
+	papersHTML, _ = io.ReadAll(papersResp.Body)
+	if !strings.Contains(string(papersHTML), "/paper/ny-nyt/20260630.thumb.jpg") {
+		t.Error("/admin/papers missing generated .thumb.jpg URL for ny-nyt")
+	}
+}
+
+func TestUI_ArchiveInfiniteScrollFilterAndJump(t *testing.T) {
+	dir := t.TempDir()
+	arch := &archive.Store{Root: filepath.Join(dir, "archive")}
+	var pngBuf bytes.Buffer
+	if err := imgops.EncodePNG(&pngBuf, imgops.NewGray(64, 96, 80)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed 4 days for ny-nyt (PDF) and 3 days for ma-bg (PNG, missing June 28).
+	for _, dayNum := range []int{27, 28, 29, 30} {
+		d := time.Date(2026, 6, dayNum, 0, 0, 0, 0, time.UTC)
+		if _, err := arch.Put("ny-nyt", source.Edition{
+			Date: d, Media: source.MediaPDF, Data: []byte("%PDF-1.7"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if dayNum != 28 {
+			if _, err := arch.Put("ma-bg", source.Edition{
+				Date: d, Media: source.MediaImage, Data: pngBuf.Bytes(),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	p, err := broadsheet.New(broadsheet.Config{
+		DataDir: dir,
+		Width:   64,
+		Sources: []broadsheet.Source{
+			{ID: "ny-nyt", DisplayName: "The New York Times"},
+			{ID: "ma-bg", DisplayName: "The Boston Globe"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+
+	srv := httptest.NewServer(newRouter(p, slog.New(slog.DiscardHandler), ""))
+	t.Cleanup(srv.Close)
+
+	// Page 1 with limit=2: June 30 and June 29, plus htmx sentinel for before=20260629.
+	resp := get(t, srv.URL+"/admin/archive?limit=2")
+	body, _ := io.ReadAll(resp.Body)
+	html := string(body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("/admin/archive = %d, want 200", resp.StatusCode)
+	}
+	if !strings.Contains(html, "/paper/ny-nyt/20260630.pdf") {
+		t.Error("PDF edition missing direct .pdf link")
+	}
+	if !strings.Contains(html, "/paper/ma-bg/20260630.png") {
+		t.Error("image edition missing .png link")
+	}
+	if !strings.Contains(html, `/admin/fragments/archive?before=20260629`) {
+		t.Errorf("page 1 missing htmx infinite-scroll sentinel for before=20260629")
+	}
+	if strings.Contains(html, `data-date="20260628"`) {
+		t.Error("page 1 with limit=2 should not include June 28")
+	}
+
+	// Fragment page 2: June 28 (with Boston Globe gap) and June 27, no more sentinel.
+	fragResp := get(t, srv.URL+"/admin/fragments/archive?before=20260629&limit=2")
+	fragBody, _ := io.ReadAll(fragResp.Body)
+	frag := string(fragBody)
+	if fragResp.StatusCode != http.StatusOK {
+		t.Fatalf("/admin/fragments/archive = %d, want 200", fragResp.StatusCode)
+	}
+	if !strings.Contains(frag, `data-date="20260628"`) || !strings.Contains(frag, `data-date="20260627"`) {
+		t.Error("fragment page 2 missing June 28 / June 27")
+	}
+	if !strings.Contains(frag, "No edition: The Boston Globe") {
+		t.Error("fragment page 2 missing gap notice for The Boston Globe on June 28")
+	}
+	if strings.Contains(frag, "hx-get=") {
+		t.Error("final fragment should not emit another hx-get sentinel")
+	}
+
+	// Single-source filter + date jump.
+	filtResp := get(t, srv.URL+"/admin/archive?source=ny-nyt&date=2026-06-28")
+	filtBody, _ := io.ReadAll(filtResp.Body)
+	filt := string(filtBody)
+	if filtResp.StatusCode != http.StatusOK {
+		t.Fatalf("filtered archive = %d, want 200", filtResp.StatusCode)
+	}
+	if !strings.Contains(filt, "/paper/ny-nyt/20260628.pdf") || strings.Contains(filt, "/paper/ny-nyt/20260629.pdf") {
+		t.Error("date jump to 2026-06-28 did not bound single-source editions inclusively")
+	}
+	if strings.Contains(filt, "/paper/ma-bg/") {
+		t.Error("source=ny-nyt leaked ma-bg editions")
+	}
+
+	// Invalid query params return 400.
+	if r := get(t, srv.URL+"/admin/archive?source=../bad"); r.StatusCode != http.StatusBadRequest {
+		t.Errorf("invalid source param = %d, want 400", r.StatusCode)
+	}
+	if r := get(t, srv.URL+"/admin/archive?date=nope"); r.StatusCode != http.StatusBadRequest {
+		t.Errorf("invalid date param = %d, want 400", r.StatusCode)
+	}
+	// Valid-syntax unknown source shows a single clear empty message, not both.
+	emptyResp := get(t, srv.URL+"/admin/archive?source=no-such-paper")
+	emptyBody, _ := io.ReadAll(emptyResp.Body)
+	emptyHTML := string(emptyBody)
+	if !strings.Contains(emptyHTML, "No editions match the selected filter") ||
+		strings.Contains(emptyHTML, "No archived editions on or before this date") {
+		t.Errorf("unknown source empty state contradicted itself: %.400s", emptyHTML)
+	}
 }

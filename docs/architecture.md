@@ -38,32 +38,48 @@ is the one legacy exception until it's removed.)
 ```
 <BROADSHEET_DATA_DIR>/
   archive/<source-id>/<YYYYMMDD>.pdf   # durable source of truth; kept forever by default
+  thumbs/<source-id>/<YYYYMMDD>.<mtime>.<crop>.jpg
+                                       # background-generated 320px cropped grayscale JPEG
+                                       # thumbnails (~30–50 KB each); persisted across restarts
   broadsheet.db                        # SQLite: source catalog/enabled set,
                                        # provider ETags, fetch-event history (30d),
                                        # crop overrides
 
 <BROADSHEET_CACHE_DIR>/                # defaults to <BROADSHEET_DATA_DIR>/cache
-  <source-id>/<YYYYMMDD>.<mtime>.w<W>.png # disposable master renders (keyed by
-                                       # edition date + archive mtime + master
-                                       # width); LRU-capped at
-                                       # BROADSHEET_CACHE_MAX_SIZE, evict anytime
+  <source-id>/<YYYYMMDD>.<mtime>.<id>.w<W>.png # disposable master renders (keyed by
+                                       # edition date + archive mtime + canonical
+                                       # artifact identity + master width);
+                                       # LRU-capped at BROADSHEET_CACHE_MAX_SIZE,
+                                       # evict anytime
 ```
 
-Two directories, very different lifetimes:
+Three directories, distinct roles:
 
 - `archive/` — the PDFs are the state. They're what has value, kept forever by
   default (opt into finite pruning via `BROADSHEET_ARCHIVE_DAYS`), and keyed by
   edition date. Written atomically (temp + sync + rename + dir sync); if a
   re-post arrives with different bytes for the same day, the prior file is
-  preserved alongside as `<YYYYMMDD>.<mtime>.<ext>` before replacement.
-- `cache/` — the PNGs aren't state. They're just renders derived from a PDF,
-  self-bounded to `BROADSHEET_CACHE_MAX_SIZE` (default `512Mi`, LRU eviction
-  after writes and on reconcile) and movable to a dedicated unbacked directory
-  (`BROADSHEET_CACHE_DIR`, e.g. an `emptyDir`; do not share it with unrelated
-  files) so backups and persistent volumes only hold irreplaceable PDFs and
-  `broadsheet.db`. Evict any PNG whenever you like and you've lost a few
-  hundred milliseconds of re-render, nothing more. `rm -rf cache/` is always
-  safe.
+  preserved alongside as `<YYYYMMDD>.<mtime>.<ext>` before replacement. Validated
+  `source-id` directories (`[a-z0-9]+(?:-[a-z0-9]+)*`) are indexed in memory
+  (cold directory scans verify regular non-empty files once per directory mtime
+  change; warm reads hit memory without per-file `stat` walks), so archive
+  browsing needs no SQLite mirror.
+- `thumbs/` — `320px` cropped grayscale JPEGs (~30–50 KB each, ~250–310 MB/year
+  for 14 daily papers or ~1.5–2.5 GB at 50,000 editions) generated
+  asynchronously on archive ingest and via a low-priority background backfill
+  that yields to live display renders. Rasterized at master width in memory,
+  cropped with the same detector as displays, and written directly to `thumbs/`
+  without polluting `cache/`. Persisting them under `DATA_DIR` keeps archive
+  scrolling instant once backfill completes and across pod restarts; deleting
+  `thumbs/` is safe and triggers a clean background rebuild.
+- `cache/` — the master PNGs aren't state. They're renders derived from a PDF
+  for e-ink/device framing, self-bounded to `BROADSHEET_CACHE_MAX_SIZE` (default
+  `512Mi`, LRU eviction after writes and on reconcile) and movable to a dedicated
+  unbacked directory (`BROADSHEET_CACHE_DIR`, e.g. an `emptyDir`; do not share it
+  with unrelated files) so backups and persistent volumes only hold irreplaceable
+  PDFs, pre-generated thumbnails, and `broadsheet.db`. Evict any PNG whenever
+  you like and you've lost a few hundred milliseconds of re-render, nothing more.
+  `rm -rf cache/` is always safe.
 
 `broadsheet.db` holds the records a UI can eventually mutate: the catalog's
 enabled set, provider ETags, fetch-event health history, and crop overrides.
@@ -323,11 +339,14 @@ upstream on demand.
 | `GET /rotation.png` | The rotation's current paper as a raw PNG. Pure read; `ETag` + `Cache-Control: max-age=<to boundary>`. |
 | `GET /api/display` | TRMNL-wire-compatible JSON envelope: `image_url` (slot-explicit) + `refresh_rate` (seconds to the next slot boundary). |
 | `GET /paper/{id}.png` | Newest archived edition for a specific source. Pure read, `ETag`'d. |
+| `GET /paper/{id}.thumb.jpg` | Pre-generated 320px cropped grayscale JPEG thumbnail for a source's newest edition (non-blocking; 404 when pending). |
 | `GET /sources` | JSON: the configured sources and their health. |
 | `GET /health` | Liveness — 200 whenever the process is up. |
 | `GET /healthz` | Readiness — 200 once at least one usable edition is archived. |
-| `GET /paper/{id}/{date}.png` | A specific archived edition (`YYYYMMDD`). |
-| `GET /admin` | Admin UI: server-rendered pages + htmx fragments over the same engine. Status (auto-refreshing health), Papers (catalog with live toggle/refresh), URL builder. Mutations take the bearer token or the SameSite=Strict cookie planted by `?token=`. |
+| `GET /paper/{id}/{date}.png` | A specific archived edition (`YYYYMMDD`) rendered as PNG. |
+| `GET /paper/{id}/{date}.pdf` | Raw archived PDF streamed directly (`os.Root`-confined, `nosniff`, `ETag`, `Range`, `?download=1`). Returns 404 for image-only editions. |
+| `GET /paper/{id}/{date}.thumb.jpg` | Pre-generated 320px cropped grayscale JPEG thumbnail for a specific edition (non-blocking; 404 when pending). |
+| `GET /admin` | Admin UI: server-rendered pages + htmx fragments over the same engine. Status (auto-refreshing health), Papers (catalog with live toggle/refresh), Archive (vertical date-descending infinite-scroll gallery with paper filter, date jump, and historical gap notices), URL builder. Mutations take the bearer token or the SameSite=Strict cookie planted by `?token=`. |
 | `/api/v1/…` | Management plane (JSON): status, catalog with enabled flags + health, enable/disable (applies live — the engine reloads its source set), on-demand refresh, edition listing. Mutations honor `BROADSHEET_ADMIN_TOKEN`. |
 | `GET /`, `GET /current.png` | **Deprecated.** The old advance-on-GET rotation (per-device cursor, `?device=`). Kept for existing deployments; will be removed before 1.0. |
 
@@ -336,14 +355,17 @@ weekend of all-304 no-op polls is healthy), while `last_edition_ok` is when an
 edition last actually stored; failures carry the newest error message until an
 edition stores again.
 
-The image endpoints take framing params — `?w=` / `?h=` (target size),
+The rendered PNG endpoints (`/rotation.png`, `/paper/{id}.png`,
+`/paper/{id}/{date}.png`) take framing params — `?w=` / `?h=` (target size),
 `?fit=contain|cover`, `?margin=<pct>` — and the rotation endpoints take
-`?sources=<ids>`, `?interval=<dur>`, `?phase=<n>`, `?slot=<n>`. Every response
-sets `X-Broadsheet-Source`, `-Width`, `-Height`, and `-Days-Old`, plus
+`?sources=<ids>`, `?interval=<dur>`, `?phase=<n>`, `?slot=<n>`. Rendered PNG
+responses set `X-Broadsheet-Source`, `-Width`, `-Height`, and `-Days-Old`, plus
 `X-Broadsheet-Stale: true` when a slot's source had nothing archived and the next
 source with content was substituted, and `X-Broadsheet-Crop: x,y,w,h`
 (normalized) when a crop was applied. Rotation responses add `X-Broadsheet-Slot`
-and `X-Broadsheet-Next-Change` (seconds until the rotation advances).
+and `X-Broadsheet-Next-Change` (seconds until the rotation advances). Static
+thumbnail (`.thumb.jpg`) and raw PDF (`.pdf`) endpoints set `X-Broadsheet-Source`
+and `ETag` without framing parameters.
 
 `X-Broadsheet-Days-Old` is `floor(now − edition date)` in whole days — elapsed time
 since the edition, which sidesteps the timezone off-by-one you'd get comparing
