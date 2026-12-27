@@ -400,11 +400,9 @@ func New(cfg Config) (*Engine, error) {
 	}
 	cfg.CacheDir = cacheDir
 
-	// Migrate legacy malformed catalog ID directory (bra^pe-jdc -> bra-pe-jdc)
-	// once on startup before indexing, and warn on any other non-hidden
-	// directories whose name fails the source ID grammar so pre-existing data
-	// isn't silently orphaned.
-	migrateLegacyArchiveDirs(archiveDir, cfg.Logger)
+	// Warn on any non-hidden directories under archiveDir whose name fails the
+	// source ID grammar so pre-existing directories aren't ignored silently.
+	warnInvalidArchiveDirs(archiveDir, cfg.Logger)
 
 	// A pre-rename deployment's database moves over automatically — once,
 	// before the store opens it (WAL sidecars included).
@@ -563,28 +561,9 @@ func checkDisjointDirs(labelA, dirA, labelB, dirB string) error {
 	return nil
 }
 
-// migrateLegacyArchiveDirs renames known historical malformed source ID
-// directories (such as bra^pe-jdc -> bra-pe-jdc) once on boot when the target
-// does not yet exist, and logs a warning for any other non-hidden directory
-// that does not match the source ID grammar.
-func migrateLegacyArchiveDirs(archiveDir string, logger *slog.Logger) {
-	legacyRenames := map[string]string{
-		"bra^pe-jdc": "bra-pe-jdc",
-	}
-	for oldID, newID := range legacyRenames {
-		oldPath := filepath.Join(archiveDir, oldID)
-		newPath := filepath.Join(archiveDir, newID)
-		if fi, err := os.Stat(oldPath); err == nil && fi.IsDir() {
-			if _, dstErr := os.Stat(newPath); os.IsNotExist(dstErr) {
-				if err := os.Rename(oldPath, newPath); err != nil {
-					logger.Warn("failed to migrate legacy archive directory",
-						"from", oldID, "to", newID, "err", err)
-				} else {
-					logger.Info("migrated legacy archive directory", "from", oldID, "to", newID)
-				}
-			}
-		}
-	}
+// warnInvalidArchiveDirs logs a startup warning for any non-hidden directory
+// under archiveDir whose name does not match the source ID grammar.
+func warnInvalidArchiveDirs(archiveDir string, logger *slog.Logger) {
 	dirs, err := os.ReadDir(archiveDir)
 	if err != nil {
 		return

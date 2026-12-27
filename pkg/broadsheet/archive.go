@@ -251,32 +251,28 @@ func (p *Engine) ArchivePage(req ArchivePageRequest) ArchivePage {
 		limit = 60
 	}
 
-	end := min(start+limit, len(allDays))
-	window := allDays[start:end]
-	if end < len(allDays) && len(window) > 0 {
-		page.HasMore = true
-		page.NextBefore = window[len(window)-1]
-	}
-
-	// Collect thumbnail filenames and crop plans once per source on this page,
-	// then check exact artifact identity for only the visible editions.
+	// Walk days starting at start until we collect `limit` non-empty usable
+	// days (or exhaust allDays), so an in-place truncated day never strands
+	// older valid editions behind an empty chunk.
 	master := WidthMaster(p.cfg)
 	thumbsBySrc := make(map[string]map[string]struct{})
 	plansBySrc := make(map[string]cropPlan)
-	for _, d := range window {
-		for _, e := range byDay[dayInt(d)] {
-			if _, seen := thumbsBySrc[e.SourceID]; !seen {
-				thumbsBySrc[e.SourceID] = p.existingThumbFiles(e.SourceID)
-				plansBySrc[e.SourceID] = p.resolveCrop(e.SourceID)
-			}
+	ensureSrcMeta := func(sourceID string) {
+		if _, seen := thumbsBySrc[sourceID]; !seen {
+			thumbsBySrc[sourceID] = p.existingThumbFiles(sourceID)
+			plansBySrc[sourceID] = p.resolveCrop(sourceID)
 		}
 	}
 
 	nowUTC := p.now().UTC()
 	todayUTC := time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), 0, 0, 0, 0, time.UTC)
 
-	days := make([]ArchiveDay, 0, len(window))
-	for _, d := range window {
+	days := make([]ArchiveDay, 0, limit)
+	idxDay := start
+	for idxDay < len(allDays) && len(days) < limit {
+		d := allDays[idxDay]
+		idxDay++
+
 		entries := byDay[dayInt(d)]
 		editions := make([]ArchiveEdition, 0, len(entries))
 		present := make(map[string]bool, len(entries))
@@ -299,6 +295,7 @@ func (p *Engine) ArchivePage(req ArchivePageRequest) ArchivePage {
 				}
 				e = cur
 			}
+			ensureSrcMeta(e.SourceID)
 			present[e.SourceID] = true
 			hash := thumbVariantHash(e, srcInfo, master, plansBySrc[e.SourceID].token)
 			wantName := thumbFileName(e.Date, srcInfo.ModTime().UTC(), hash)
@@ -347,6 +344,10 @@ func (p *Engine) ArchivePage(req ArchivePageRequest) ArchivePage {
 			Editions: editions,
 			Missing:  missing,
 		})
+	}
+	if idxDay < len(allDays) && len(days) > 0 {
+		page.HasMore = true
+		page.NextBefore = days[len(days)-1].Date
 	}
 	page.Days = days
 	return page

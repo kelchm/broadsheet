@@ -721,6 +721,20 @@ func TestThumbnails_ZeroByteThumbNotReadyAndInPlaceTruncateHeals(t *testing.T) {
 	if len(pg2.Days) != 1 || len(pg2.Days[0].Editions) != 1 || pg2.Days[0].Editions[0].Media != source.MediaImage {
 		t.Fatalf("ArchivePage after in-place PDF truncation = %+v, want fallback to MediaImage", pg2.Days)
 	}
+
+	// Refill pagination when the newest day is truncated in place with Limit=1.
+	dPrev := time.Date(2026, 6, 29, 0, 0, 0, 0, time.UTC)
+	if _, err := arch.Put("a", source.Edition{Date: dPrev, Media: source.MediaPDF, Data: []byte("%PDF-prev")}); err != nil {
+		t.Fatal(err)
+	}
+	_ = p.ArchivePage(ArchivePageRequest{Limit: 1}) // warm index with June 30 + June 29
+	if err := os.Truncate(filepath.Join(arch.Root, "a", "20260630.png"), 0); err != nil {
+		t.Fatal(err)
+	}
+	pg3 := p.ArchivePage(ArchivePageRequest{Limit: 1})
+	if len(pg3.Days) != 1 || !pg3.Days[0].Date.Equal(dPrev) || pg3.HasMore {
+		t.Fatalf("ArchivePage(Limit=1) after truncating newest day = %+v (hasMore=%v), want June 29", pg3.Days, pg3.HasMore)
+	}
 }
 
 func TestMasterPNGPath_CaseSensitiveArtifactIdentity(t *testing.T) {
@@ -991,31 +1005,6 @@ func TestThumbnails_PruneSkipsUnreadableOrEmptyArchive(t *testing.T) {
 			t.Errorf("thumbnail wiped on empty archive: got %v", matches)
 		}
 	})
-}
-
-func TestNew_MigratesLegacyBraPeJdcArchiveDir(t *testing.T) {
-	dataDir := t.TempDir()
-	legacyDir := filepath.Join(dataDir, "archive", "bra^pe-jdc")
-	if err := os.MkdirAll(legacyDir, 0o750); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(legacyDir, "20260710.pdf"), []byte("%PDF-legacy"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	p, err := New(Config{DataDir: dataDir, Width: 128})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer func() { _ = p.Close() }()
-
-	idx := p.ArchiveIndex()
-	if len(idx["bra-pe-jdc"]) != 1 {
-		t.Errorf("migrated bra-pe-jdc editions = %v, want 1", idx["bra-pe-jdc"])
-	}
-	if _, err := os.Stat(legacyDir); !os.IsNotExist(err) {
-		t.Errorf("legacy bra^pe-jdc dir still exists: %v", err)
-	}
 }
 
 func TestClose_StopsActiveBackfillCleanly(t *testing.T) {

@@ -71,10 +71,12 @@ type rawArchiveFile struct {
 }
 
 type sourceDirCache struct {
-	dirMT   time.Time
-	scanAt  time.Time
-	raw     []rawArchiveFile // sorted ascending by (date, rank, name)
-	entries []Entry          // deduplicated canonical entry per date, oldest first
+	dirMT    time.Time
+	scanAt   time.Time
+	raw      []rawArchiveFile // sorted ascending by (date, rank, name)
+	entries  []Entry          // deduplicated canonical entry per date, oldest first
+	entryErr error            // first non-ENOENT child stat error seen during scan
+	unusable []string         // date-matching filenames excluded as empty/unusable
 }
 
 // Entry is one archived edition on disk.
@@ -236,11 +238,27 @@ func (s *Store) cachedSourceDirChecked(sourceID string) (*sourceDirCache, error)
 	dirMT := fi.ModTime()
 
 	s.idxMu.Lock()
-	if c := s.idxBySource[sourceID]; c != nil && dirCacheFresh(dirMT, c.dirMT, c.scanAt) {
-		s.idxMu.Unlock()
-		return c, nil
+	c := s.idxBySource[sourceID]
+	fresh := c != nil && dirCacheFresh(dirMT, c.dirMT, c.scanAt)
+	var cachedUnusable []string
+	if fresh && len(c.unusable) > 0 {
+		cachedUnusable = c.unusable
 	}
 	s.idxMu.Unlock()
+	if fresh {
+		// In-place writes to a previously excluded (empty) file don't update
+		// dirMT; re-check only the excluded names (empty in healthy archives).
+		recheck := false
+		for _, name := range cachedUnusable {
+			if sfi, serr := os.Stat(filepath.Join(dir, name)); serr == nil && sfi.Mode().IsRegular() && sfi.Size() > 0 {
+				recheck = true
+				break
+			}
+		}
+		if !recheck {
+			return c, nil
+		}
+	}
 
 	scanAt := time.Now()
 	files, err := os.ReadDir(dir)
@@ -292,11 +310,16 @@ func (s *Store) cachedSourceDirChecked(sourceID string) (*sourceDirCache, error)
 	// Build deduplicated canonical entries per date, selecting the highest-rank
 	// usable (non-empty regular) file on each date so Index agrees with Get,
 	// List, and Newest even when zero-byte files, dangling symlinks, or non-
-	// regular files exist alongside valid editions. Non-ENOENT stat errors
-	// (e.g. EACCES on a directory lacking execute permission) abort the scan so
-	// callers like thumbnail pruning never mistake an unreadable source for
-	// deleted editions.
+	// regular files exist alongside valid editions. Record any non-ENOENT child
+	// stat error (e.g. ELOOP or EACCES) in c.entryErr without discarding the
+	// directory's raw listing, so targeted Get/Newest lookups for healthy dates
+	// keep working while conservative callers like IndexChecked/pruneThumbs see
+	// the error.
 	entries := make([]Entry, 0, len(raw))
+	var (
+		entryErr error
+		unusable []string
+	)
 	for i := 0; i < len(raw); {
 		j := i + 1
 		for j < len(raw) && raw[j].date.Equal(raw[i].date) {
@@ -307,10 +330,11 @@ func (s *Store) cachedSourceDirChecked(sourceID string) (*sourceDirCache, error)
 			p := filepath.Join(dir, rf.name)
 			sfi, err := os.Stat(p)
 			if err != nil {
-				if os.IsNotExist(err) {
-					continue
+				if !os.IsNotExist(err) && entryErr == nil {
+					entryErr = err
 				}
-				return nil, err
+				unusable = append(unusable, rf.name)
+				continue
 			}
 			if sfi.Mode().IsRegular() && sfi.Size() > 0 {
 				entries = append(entries, Entry{
@@ -321,15 +345,18 @@ func (s *Store) cachedSourceDirChecked(sourceID string) (*sourceDirCache, error)
 				})
 				break
 			}
+			unusable = append(unusable, rf.name)
 		}
 		i = j
 	}
 
-	c := &sourceDirCache{
-		dirMT:   dirMT,
-		scanAt:  scanAt,
-		raw:     raw,
-		entries: entries,
+	c = &sourceDirCache{
+		dirMT:    dirMT,
+		scanAt:   scanAt,
+		raw:      raw,
+		entries:  entries,
+		entryErr: entryErr,
+		unusable: unusable,
 	}
 	s.idxMu.Lock()
 	if s.idxBySource == nil {
@@ -595,6 +622,40 @@ func (s *Store) Has(sourceID string, date time.Time) bool {
 	return ok
 }
 
+// HasChecked reports whether an edition for (sourceID, date's day) is stored,
+// returning any non-ENOENT directory or stat error so cleanup callers never
+// mistake an unreadable archive for a deleted edition.
+func (s *Store) HasChecked(sourceID string, date time.Time) (bool, error) {
+	if !source.ValidID(sourceID) || date.IsZero() {
+		return false, nil
+	}
+	c, err := s.cachedSourceDirChecked(sourceID)
+	if err != nil {
+		return false, err
+	}
+	if c == nil || len(c.raw) == 0 {
+		return false, nil
+	}
+	day := dayUTC(date)
+	dir := filepath.Join(s.Root, sourceID)
+	end := sort.Search(len(c.raw), func(i int) bool { return c.raw[i].date.After(day) })
+	var statErr error
+	for i := end - 1; i >= 0 && c.raw[i].date.Equal(day); i-- {
+		p := filepath.Join(dir, c.raw[i].name)
+		fi, err := os.Stat(p)
+		if err != nil {
+			if !os.IsNotExist(err) && statErr == nil {
+				statErr = err
+			}
+			continue
+		}
+		if fi.Mode().IsRegular() && fi.Size() > 0 {
+			return true, nil
+		}
+	}
+	return false, statErr
+}
+
 // SourceIDs returns every valid source directory present in the archive, sorted.
 func (s *Store) SourceIDs() []string {
 	return s.cachedSourceIDs()
@@ -627,7 +688,16 @@ func (s *Store) IndexChecked() (map[string][]Entry, map[string]error, error) {
 			srcErrs[id] = serr
 			continue
 		}
-		if c == nil || len(c.entries) == 0 {
+		if c == nil {
+			continue
+		}
+		if c.entryErr != nil {
+			if srcErrs == nil {
+				srcErrs = make(map[string]error)
+			}
+			srcErrs[id] = c.entryErr
+		}
+		if len(c.entries) == 0 {
 			continue
 		}
 		cp := make([]Entry, len(c.entries))
@@ -688,7 +758,10 @@ func (s *Store) OpenPDF(sourceID string, date time.Time) (*os.File, os.FileInfo,
 	if !source.ValidID(sourceID) || date.IsZero() {
 		return nil, nil, os.ErrNotExist
 	}
-	c := s.cachedSourceDir(sourceID)
+	c, err := s.cachedSourceDirChecked(sourceID)
+	if err != nil {
+		return nil, nil, err
+	}
 	if c == nil || len(c.raw) == 0 {
 		return nil, nil, os.ErrNotExist
 	}

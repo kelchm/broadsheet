@@ -300,28 +300,49 @@ func (p *Engine) clearThumbFailure(fk thumbFailKey) {
 
 // GenerateThumbnail synchronously generates and persists the 320px cropped
 // grayscale JPEG thumbnail for (sourceID, date) if it does not already exist
-// for the archived edition's current artifact and crop settings.
+// for the archived edition's current artifact and crop settings. If the edition
+// is replaced mid-render, it retries once against the new revision so a nil
+// return guarantees a usable thumbnail exists on disk for the current revision.
 func (p *Engine) GenerateThumbnail(ctx context.Context, sourceID string, date time.Time) error {
 	if !source.ValidID(sourceID) || !p.knownSource(sourceID) {
 		return fmt.Errorf("%w: %q", ErrUnknownSource, sourceID)
 	}
-	_, err := p.ensureThumbnail(ctx, sourceID, date, false)
-	return err
+	for attempt := range 2 {
+		status, err := p.ensureThumbnail(ctx, sourceID, date, false)
+		if err != nil {
+			return err
+		}
+		if status != thumbSuperseded {
+			return nil
+		}
+		if attempt == 1 {
+			return fmt.Errorf("broadsheet: edition %s/%s changed concurrently during thumbnail generation",
+				sourceID, date.UTC().Format("20060102"))
+		}
+	}
+	return nil
 }
 
+type thumbEnsureStatus int
+
+const (
+	thumbExisting thumbEnsureStatus = iota
+	thumbCreated
+	thumbSuperseded
+)
+
 // ensureThumbnail generates the JPEG thumbnail for (sourceID, date) if missing.
-// Returns created=true when a new thumbnail was rendered and written.
-func (p *Engine) ensureThumbnail(ctx context.Context, sourceID string, date time.Time, lowPriority bool) (bool, error) {
+func (p *Engine) ensureThumbnail(ctx context.Context, sourceID string, date time.Time, lowPriority bool) (thumbEnsureStatus, error) {
 	if err := ctx.Err(); err != nil {
-		return false, err
+		return thumbExisting, err
 	}
 	entry, ok := p.archive.Get(sourceID, date)
 	if !ok {
-		return false, fmt.Errorf("%w: %s has no edition for %s", ErrEditionNotFound, sourceID, date.UTC().Format("20060102"))
+		return thumbExisting, fmt.Errorf("%w: %s has no edition for %s", ErrEditionNotFound, sourceID, date.UTC().Format("20060102"))
 	}
 	srcInfo, err := os.Stat(entry.Path)
 	if err != nil {
-		return false, fmt.Errorf("broadsheet: stat archive: %w", err)
+		return thumbExisting, fmt.Errorf("broadsheet: stat archive: %w", err)
 	}
 	srcMtime := srcInfo.ModTime().UTC()
 	master := WidthMaster(p.cfg)
@@ -331,7 +352,7 @@ func (p *Engine) ensureThumbnail(ctx context.Context, sourceID string, date time
 	dstPath := filepath.Join(p.thumbsDir, sourceID, thumbFileName(entry.Date, srcMtime, variantHash))
 
 	if renderCacheExists(dstPath) {
-		return false, nil
+		return thumbExisting, nil
 	}
 
 	fk := thumbFailKey{
@@ -341,7 +362,7 @@ func (p *Engine) ensureThumbnail(ctx context.Context, sourceID string, date time
 		variantHash: variantHash,
 	}
 	if lowPriority && p.thumbInBackoff(fk, p.now()) {
-		return false, nil
+		return thumbExisting, nil
 	}
 
 	// Track in-flight singleflight work under bgWg so Close() cancels bgStopCtx
@@ -351,7 +372,7 @@ func (p *Engine) ensureThumbnail(ctx context.Context, sourceID string, date time
 	p.bgMu.Lock()
 	if p.bgClosed {
 		p.bgMu.Unlock()
-		return false, context.Canceled
+		return thumbExisting, context.Canceled
 	}
 	p.bgWg.Add(1)
 	p.bgMu.Unlock()
@@ -359,7 +380,7 @@ func (p *Engine) ensureThumbnail(ctx context.Context, sourceID string, date time
 	resCh := make(chan singleflight.Result, 1)
 	ch := p.thumbSF.DoChan(dstPath, func() (any, error) {
 		if renderCacheExists(dstPath) {
-			return false, nil
+			return thumbExisting, nil
 		}
 		baseCtx := p.bgStopCtx
 		if baseCtx == nil {
@@ -367,15 +388,17 @@ func (p *Engine) ensureThumbnail(ctx context.Context, sourceID string, date time
 		}
 		rctx, cancel := context.WithTimeout(baseCtx, renderTimeout)
 		defer cancel()
-		err := p.safeRenderAndWriteThumbnail(rctx, entry, srcInfo, master, plan, dstPath, lowPriority)
+		status, err := p.safeRenderAndWriteThumbnail(rctx, entry, srcInfo, master, plan, dstPath, lowPriority)
 		if err != nil {
-			if lowPriority && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			if lowPriority && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrEditionNotFound) {
 				p.recordThumbFailure(fk, p.now())
 			}
-			return false, err
+			return thumbExisting, err
 		}
-		p.clearThumbFailure(fk)
-		return true, nil
+		if status == thumbCreated {
+			p.clearThumbFailure(fk)
+		}
+		return status, nil
 	})
 	go func() {
 		resCh <- <-ch
@@ -385,12 +408,12 @@ func (p *Engine) ensureThumbnail(ctx context.Context, sourceID string, date time
 	select {
 	case res := <-resCh:
 		if res.Err != nil {
-			return false, res.Err
+			return thumbExisting, res.Err
 		}
-		created, _ := res.Val.(bool)
-		return created, nil
+		status, _ := res.Val.(thumbEnsureStatus)
+		return status, nil
 	case <-ctx.Done():
-		return false, ctx.Err()
+		return thumbExisting, ctx.Err()
 	}
 }
 
@@ -402,9 +425,10 @@ func (p *Engine) safeRenderAndWriteThumbnail(
 	plan cropPlan,
 	dstPath string,
 	lowPriority bool,
-) (err error) {
+) (status thumbEnsureStatus, err error) {
 	defer func() {
 		if r := recover(); r != nil {
+			status = thumbExisting
 			err = fmt.Errorf("broadsheet: panic generating thumbnail for %s/%s: %v",
 				entry.SourceID, entry.Date.UTC().Format("20060102"), r)
 			p.cfg.Logger.Error("recovered panic in thumbnail generator",
@@ -425,17 +449,17 @@ func (p *Engine) renderAndWriteThumbnail(
 	plan cropPlan,
 	dstPath string,
 	lowPriority bool,
-) error {
+) (thumbEnsureStatus, error) {
 	// If the master PNG is already warm in CacheDir, decode, crop, and downscale
 	// while holding composeSem instead of running MuPDF again.
 	thumb, ok, err := p.tryThumbFromCachedMaster(ctx, entry, srcInfo, master, plan, lowPriority)
 	if err != nil {
-		return err
+		return thumbExisting, err
 	}
 
 	if !ok {
 		if err := p.acquireThumbRenderSlot(ctx, lowPriority); err != nil {
-			return err
+			return thumbExisting, err
 		}
 		// Keep renderSem held until the 1600px raster is downscaled to 320px so
 		// peak memory stays bounded on small hosts, then release before disk I/O.
@@ -451,15 +475,15 @@ func (p *Engine) renderAndWriteThumbnail(
 			return p.cropAndResizeThumb(ctx, img, plan)
 		}()
 		if err != nil {
-			return err
+			return thumbExisting, err
 		}
 		if thumb == nil {
-			return nil // created concurrently while waiting
+			return thumbExisting, nil // created concurrently while waiting
 		}
 	}
 
 	if err := ctx.Err(); err != nil {
-		return err
+		return thumbExisting, err
 	}
 
 	// Serialize publication and sibling cleanup per (source, day) and verify
@@ -471,24 +495,24 @@ func (p *Engine) renderAndWriteThumbnail(
 
 	curEntry, curOK := p.archive.Get(entry.SourceID, entry.Date)
 	if !curOK {
-		return nil // edition was removed while rendering
+		return thumbExisting, fmt.Errorf("%w: %s/%s removed during thumbnail render", ErrEditionNotFound, entry.SourceID, dayStr)
 	}
 	curInfo, statErr := os.Stat(curEntry.Path)
 	if statErr != nil {
-		return nil
+		return thumbExisting, fmt.Errorf("broadsheet: stat archive before thumb publish: %w", statErr)
 	}
 	curPlan := p.resolveCrop(entry.SourceID)
 	curHash := thumbVariantHash(curEntry, curInfo, master, curPlan.token)
 	curDst := filepath.Join(p.thumbsDir, entry.SourceID, thumbFileName(curEntry.Date, curInfo.ModTime().UTC(), curHash))
 	if curDst != dstPath {
-		return nil // superseded by a newer archive revision or crop change
+		return thumbSuperseded, nil
 	}
 
 	if err := writeAtomicJPEG(dstPath, thumb, thumbQuality); err != nil {
-		return fmt.Errorf("broadsheet: write thumbnail: %w", err)
+		return thumbExisting, fmt.Errorf("broadsheet: write thumbnail: %w", err)
 	}
 	cleanupSiblingThumbs(filepath.Dir(dstPath), dayStr, filepath.Base(dstPath))
-	return nil
+	return thumbCreated, nil
 }
 
 func (p *Engine) tryThumbFromCachedMaster(
@@ -703,7 +727,7 @@ func (p *Engine) runThumbBackfillPass(ctx context.Context) {
 			}
 		}
 
-		created, err := p.ensureThumbnail(ctx, e.SourceID, e.Date, true)
+		status, err := p.ensureThumbnail(ctx, e.SourceID, e.Date, true)
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
 				return
@@ -719,7 +743,7 @@ func (p *Engine) runThumbBackfillPass(ctx context.Context) {
 			}
 			continue
 		}
-		if created && delay > 0 && !sleepContext(ctx, delay) {
+		if status == thumbCreated && delay > 0 && !sleepContext(ctx, delay) {
 			return
 		}
 	}
@@ -953,9 +977,21 @@ func (p *Engine) pruneThumbs(now time.Time) (int, error) {
 				continue
 			}
 			if !srcDates[dayStr] {
-				if os.Remove(full) == nil {
-					removed++
+				// Coordinate with thumbnail publication and recheck live archive
+				// membership so a concurrent refresh + publish after our initial
+				// snapshot cannot have its new thumbnail deleted as an orphan.
+				day, perr := time.Parse("20060102", dayStr)
+				if perr != nil {
+					continue
 				}
+				unlock := p.lockThumbPub(id, dayStr)
+				exists, herr := p.archive.HasChecked(id, day.UTC())
+				if herr == nil && !exists {
+					if os.Remove(full) == nil {
+						removed++
+					}
+				}
+				unlock()
 			}
 		}
 		if remaining, err := os.ReadDir(dir); err == nil && len(remaining) == 0 {

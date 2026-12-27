@@ -750,3 +750,69 @@ func TestIndex_ConsistentWithGetOnEmptyFilesAndDanglingSymlinks(t *testing.T) {
 		t.Errorf("external file drop not visible in Index: %+v", idx2["ny-nyt"])
 	}
 }
+
+func TestHistoricalELOOPDoesNotDisableValidLookups(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("self-referential symlink test is Unix-only")
+	}
+	s := &Store{Root: t.TempDir()}
+	dir := filepath.Join(s.Root, "ny-nyt")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "20260629.pdf"), filepath.Join(dir, "20260629.pdf")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "20260630.pdf"), []byte("%PDF-ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, ok := s.Get("ny-nyt", mustDay("2026-06-30"))
+	if !ok || got.Date != mustDay("2026-06-30") {
+		t.Fatalf("Get(20260630) = (%+v, %v), want valid edition despite ELOOP sibling", got, ok)
+	}
+	newest, ok := s.Newest("ny-nyt")
+	if !ok || newest.Date != mustDay("2026-06-30") {
+		t.Fatalf("Newest = (%+v, %v), want 20260630", newest, ok)
+	}
+	idx, srcErrs, rootErr := s.IndexChecked()
+	if rootErr != nil {
+		t.Fatalf("IndexChecked rootErr = %v", rootErr)
+	}
+	if len(idx["ny-nyt"]) != 1 || idx["ny-nyt"][0].Date != mustDay("2026-06-30") {
+		t.Errorf("IndexChecked[ny-nyt] = %+v, want [20260630]", idx["ny-nyt"])
+	}
+	if srcErrs["ny-nyt"] == nil {
+		t.Error("IndexChecked did not record non-ENOENT ELOOP error for conservative pruning")
+	}
+}
+
+func TestIndex_DetectsInPlaceFillOfPreviouslyEmptyFile(t *testing.T) {
+	s := &Store{Root: t.TempDir()}
+	dir := filepath.Join(s.Root, "ny-nyt")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, "20260630.pdf")
+	if err := os.WriteFile(p, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Backdate directory mtime past racyCleanWindow so cache hit path is exercised.
+	old := time.Now().Add(-10 * time.Second)
+	if err := os.Chtimes(dir, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(s.Index()["ny-nyt"]); got != 0 {
+		t.Fatalf("initial Index len = %d, want 0 for empty file", got)
+	}
+	// Fill the existing file in place (dir mtime unchanged).
+	if err := os.WriteFile(p, []byte("%PDF-filled"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(dir, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(s.Index()["ny-nyt"]); got != 1 {
+		t.Fatalf("Index len after in-place fill = %d, want 1", got)
+	}
+}

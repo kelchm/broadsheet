@@ -28,12 +28,12 @@ live display rendering:
   `GET /paper/{id}/{date}.thumb.jpg` and `GET /paper/{id}.thumb.jpg`, and used
   by both `/admin/archive` and `/admin/papers`.
 - **Validated source IDs & in-memory archive index:** enforced the
-  `[a-z0-9]+(?:-[a-z0-9]+)*` source ID grammar across catalog load, archive
-  storage, and HTTP lookups (automatically migrating any legacy `bra^pe-jdc`
-  archive directory to `bra-pe-jdc` on boot and warning on other invalid
-  directory names); unified same-day extension precedence (preferring `.pdf`
-  over image extensions); and added an in-memory directory index invalidated on
-  writes/prunes and directory mtime changes.
+  `[a-z0-9]+(?:-[a-z0-9]+)*` source ID grammar (1–64 bytes) across catalog load,
+  archive storage, and HTTP lookups (logging a startup warning for any
+  non-hidden archive directory with an invalid name); unified same-day
+  extension precedence (preferring `.pdf` over image extensions); and added an
+  in-memory directory index invalidated on writes/prunes and directory mtime
+  changes.
 
 ### Changed: permanent PDF archival by default and self-bounding render cache
 
